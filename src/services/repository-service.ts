@@ -13,11 +13,12 @@
 //      limitation) — the scoring engine and the UI consume evidence,
 //      never bare numbers.
 
+import { mergeLatestRateLimit } from '../api/rate-limit';
 import { buildReport } from '../analysis/scoring';
 import { analyzeTrajectory, type TrajectoryResult } from '../analysis/trajectory';
 import { buildVerdict, type Verdict } from '../analysis/verdict';
 import { daysSince, daysSinceLatestRelease, median } from '../analysis/metrics';
-import type { ActivityData, ActivityEndpoint } from '../domain/activity';
+import { emptyActivityData, type ActivityData, type ActivityEndpoint } from '../domain/activity';
 import { normalizeActivityData } from '../domain/activity';
 import type { RepositoryReport } from '../domain/report';
 import {
@@ -46,8 +47,50 @@ import {
   cacheKeyForSupplyChain,
   type CacheStore,
 } from '../storage/cache';
-import { SupplyChainService, unknownSupplyChain } from '../supply-chain/service';
+import { SupplyChainService, deferredSupplyChain, unknownSupplyChain } from '../supply-chain/service';
 import type { SupplyChainData } from '../supply-chain/types';
+
+/** Batch 3 — request-economy thresholds. The unauthenticated
+ *  GitHub budget is 60 requests/hour; a fresh analysis costs at
+ *  most 16, so scheduling matters more than speed:
+ *   - core activity (7 endpoints) runs first, at most
+ *     ACTIVITY_CONCURRENCY at once (a parallel burst invites
+ *     GitHub's secondary rate limit);
+ *   - trajectory (commit_activity, 1 request, sometimes 2 with
+ *     the 202 retry) runs only when at least
+ *     TRAJECTORY_MIN_REMAINING requests remain afterwards;
+ *   - supply chain (root listing + up to 5 manifests = up to 6
+ *     GitHub requests) runs only when at least
+ *     SUPPLY_CHAIN_MIN_REMAINING remain, so it can finish and
+ *     still leave a small reserve;
+ *   - when the window is already exhausted, no secondary (or
+ *     core) live fetch is fired at all — cached data or an
+ *     honest deferred/unknown state is returned instead.
+ *  Deferred is unknown, never zero, and coverage/verdict treat
+ *  it that way. Unknown remaining (no headers) never defers:
+ *  we do not guess a budget GitHub did not report. */
+export const ACTIVITY_CONCURRENCY = 4;
+export const TRAJECTORY_MIN_REMAINING = 3;
+export const SUPPLY_CHAIN_MIN_REMAINING = 8;
+
+interface BudgetState {
+  /** Latest reported remaining requests, null when unreported. */
+  remaining: number | null;
+  /** The window is known exhausted / a rate-limit failure was
+   *  already observed: firing more live requests cannot help. */
+  limited: boolean;
+  rateLimit: RateLimitInfo | null;
+}
+
+function deferredError(label: string, rateLimit: RateLimitInfo | null): ProviderErrorData {
+  return {
+    code: 'RATE_LIMITED',
+    message: `${label} deferred to save GitHub budget — refresh later.`,
+    status: null,
+    detail: null,
+    rateLimit,
+  };
+}
 
 export interface GetOverviewOptions {
   forceRefresh?: boolean;
@@ -120,95 +163,103 @@ export class RepositoryService {
       });
     }
 
+    // Repository + languages fetch in PARALLEL when both are
+    // needed (Batch 3): they are independent, and running them
+    // sequentially only added latency. Each outcome is handled
+    // separately below, so one failure never blanks the other.
     options.onProgress?.('repository');
-    let facts: RepositoryFacts | null = repoFresh ? cachedRepo.entry.value : null;
-    let rateLimit: RateLimitInfo | null = null;
-    let repoError: ProviderError | null = null;
-    let usedStaleLang = false;
+    type RepoOutcome =
+      | { facts: RepositoryFacts; rateLimit: RateLimitInfo | null; error: null }
+      | { facts: null; rateLimit: RateLimitInfo | null; error: ProviderError };
+    type LangOutcome =
+      | { languages: LanguageBreakdown; rateLimit: RateLimitInfo | null; error: null; usedStale: boolean }
+      | { languages: LanguageBreakdown | null; rateLimit: RateLimitInfo | null; error: ProviderErrorData; usedStale: boolean };
 
-    if (!repoFresh) {
+    const fetchRepo = async (): Promise<RepoOutcome> => {
+      if (repoFresh) return { facts: cachedRepo.entry.value, rateLimit: null, error: null };
       try {
         const etag = cachedRepo?.entry.etag ?? undefined;
         const res = await provider.getRepository(ref, { etag });
-        facts = res.data;
-        rateLimit = res.rateLimit;
-        await this.cache.set(repoKey, { value: facts, fetchedAt: res.fetchedAt, etag: res.etag });
+        await this.cache.set(repoKey, { value: res.data, fetchedAt: res.fetchedAt, etag: res.etag });
+        return { facts: res.data, rateLimit: res.rateLimit, error: null };
       } catch (error) {
         if (error instanceof NotModifiedError && cachedRepo) {
           // 304: the cached body is still current, and the
           // revalidation itself is fresh evidence — update
           // fetchedAt/ETag so the next open does not revalidate
           // again, and do not label the result stale.
-          facts = { ...cachedRepo.entry.value, fetchedAt: error.fetchedAt };
-          rateLimit = error.rateLimit;
+          const facts = { ...cachedRepo.entry.value, fetchedAt: error.fetchedAt };
           await this.cache.set(repoKey, {
             value: facts,
             fetchedAt: error.fetchedAt,
             etag: error.etag ?? cachedRepo.entry.etag,
           });
-        } else if (error instanceof ProviderError) {
-          repoError = error;
-          rateLimit = error.rateLimit;
-        } else {
-          throw error;
+          return { facts, rateLimit: error.rateLimit, error: null };
         }
+        if (error instanceof ProviderError) {
+          return { facts: null, rateLimit: error.rateLimit, error };
+        }
+        throw error;
       }
-    }
+    };
 
-    if (facts === null) {
-      // No live facts. With a stale cached copy, return it labelled
-      // stale with the live error attached — the UI shows cached data
-      // with a warning instead of failing outright. Without one, fail.
-      if (cachedRepo && repoError) {
-        return this.buildResult(ref, cachedRepo.entry.value, cachedLang?.entry.value ?? null, {
-          fromCache: true,
-          stale: true,
-          languagesError: null,
-          liveError: toErrorData(repoError),
-          rateLimit,
-        });
+    const fetchLanguages = async (): Promise<LangOutcome> => {
+      if (langFresh) {
+        return { languages: cachedLang.entry.value, rateLimit: null, error: null, usedStale: false };
       }
-      throw repoError ?? new ProviderError('UNKNOWN', 'Repository could not be loaded.');
-    }
-
-    options.onProgress?.('languages');
-    let languages: LanguageBreakdown | null = langFresh ? cachedLang.entry.value : null;
-    let languagesError: ProviderErrorData | null = null;
-    if (!langFresh) {
       try {
         const etag = cachedLang?.entry.etag ?? undefined;
         const res = await provider.getLanguages(ref, { etag });
-        languages = res.data;
-        rateLimit = res.rateLimit ?? rateLimit;
-        await this.cache.set(langKey, { value: languages, fetchedAt: res.fetchedAt, etag: res.etag });
+        await this.cache.set(langKey, { value: res.data, fetchedAt: res.fetchedAt, etag: res.etag });
+        return { languages: res.data, rateLimit: res.rateLimit, error: null, usedStale: false };
       } catch (error) {
         if (error instanceof NotModifiedError && cachedLang) {
           // 304: same freshness refresh as the repository entry.
-          languages = { ...cachedLang.entry.value, fetchedAt: error.fetchedAt };
-          rateLimit = error.rateLimit ?? rateLimit;
+          const languages = { ...cachedLang.entry.value, fetchedAt: error.fetchedAt };
           await this.cache.set(langKey, {
             value: languages,
             fetchedAt: error.fetchedAt,
             etag: error.etag ?? cachedLang.entry.etag,
           });
-        } else if (error instanceof ProviderError) {
-          languagesError = toErrorData(error);
-          // Keep any stale cached languages as a labelled fallback.
-          if (cachedLang) {
-            languages = cachedLang.entry.value;
-            usedStaleLang = cachedLang.stale;
-          }
-        } else {
-          throw error;
+          return { languages, rateLimit: error.rateLimit, error: null, usedStale: false };
         }
+        if (error instanceof ProviderError) {
+          // Keep any stale cached languages as a labelled fallback.
+          return {
+            languages: cachedLang?.entry.value ?? null,
+            rateLimit: error.rateLimit,
+            error: toErrorData(error),
+            usedStale: cachedLang?.stale ?? false,
+          };
+        }
+        throw error;
       }
+    };
+
+    const [repoOutcome, langOutcome] = await Promise.all([fetchRepo(), fetchLanguages()]);
+    const rateLimit = mergeLatestRateLimit(repoOutcome.rateLimit, langOutcome.rateLimit);
+
+    if (repoOutcome.facts === null) {
+      // No live facts. With a stale cached copy, return it labelled
+      // stale with the live error attached — the UI shows cached data
+      // with a warning instead of failing outright. Without one, fail.
+      if (cachedRepo && repoOutcome.error) {
+        return this.buildResult(ref, cachedRepo.entry.value, langOutcome.languages, {
+          fromCache: true,
+          stale: true,
+          languagesError: langOutcome.error,
+          liveError: toErrorData(repoOutcome.error),
+          rateLimit,
+        });
+      }
+      throw repoOutcome.error ?? new ProviderError('UNKNOWN', 'Repository could not be loaded.');
     }
 
     options.onProgress?.('done');
-    return this.buildResult(ref, facts, languages, {
+    return this.buildResult(ref, repoOutcome.facts, langOutcome.languages, {
       fromCache: repoFresh && langFresh,
-      stale: usedStaleLang,
-      languagesError,
+      stale: langOutcome.usedStale,
+      languagesError: langOutcome.error,
       liveError: null,
       rateLimit,
     });
@@ -227,33 +278,111 @@ export class RepositoryService {
    * and they NEVER change the 0–100 health score: supply chain
    * and trajectory feed the verdict only.
    *
-   * Per-analysis request budget (fresh, no cache):
-   *   GitHub (60/hour unauthenticated): repo 1 + languages 1 +
-   *     activity 7 + commit_activity 1 + git tree 1 + manifest
-   *     contents ≤ 5 = at most 16.
-   *   OSV (free, no auth): 1 batch request for all dependencies
-   *     + at most 20 detail fetches (one per vulnerability found;
-   *     the batch reply carries only the id — severity and
-   *     summary live in the detail record).
-   *   deps.dev (free, no auth): at most 10 lookups.
-   * Activity + supply chain are cached 45 min, so a second
-   * analysis inside the window costs 0 new requests.
+   * Per-analysis request budget (fresh, no cache; Batch 3
+   * measured): GitHub repo 1 + languages 1 (parallel) + core
+   * activity 7 + commit_activity 1 + root listing 1 + manifest
+   * contents ≤ 5 = at most 16, typical 11 (one manifest).
+   * Budget-aware scheduling (see thresholds above) defers the
+   * secondary stages when the reported remaining budget is low,
+   * and fires nothing secondary when the window is exhausted.
+   * OSV: 1 batch + ≤20 detail fetches. deps.dev: ≤10 lookups.
+   * Activity + supply chain are cached 45 min and the overview
+   * 12/45 min, so a cached reopen costs 0 requests; the popup
+   * is cache-only and always costs 0.
    */
   async getReport(ref: RepoRef, options: GetReportOptions = {}): Promise<ReportResult> {
     const overview = await this.getOverview(ref, options);
     const nowMs = options.nowMs ?? Date.now();
-    const [activity, supplyChain] = await Promise.all([
-      this.getActivity(ref, options),
-      this.getSupplyChain(ref, options, overview.facts.defaultBranch, nowMs),
-    ]);
+
+    // Budget-aware scheduling (Batch 3): stages run in order —
+    // core activity, then trajectory, then supply chain — and
+    // each stage sees the latest reported remaining budget.
+    // When the overview already hit the rate limit (stale facts
+    // + live RATE_LIMITED) or reports an exhausted window, no
+    // live secondary/core fetch is fired at all.
+    const budget: BudgetState = {
+      remaining: overview.rateLimit?.remaining ?? null,
+      limited:
+        overview.liveError?.code === 'RATE_LIMITED' ||
+        (overview.rateLimit?.remaining !== null &&
+          overview.rateLimit?.remaining !== undefined &&
+          overview.rateLimit.remaining <= 0),
+      rateLimit: overview.rateLimit,
+    };
+
+    const { activity, deferredTrajectory } = await this.getActivity(ref, options, budget);
+    const supplyChain = await this.getSupplyChain(ref, options, nowMs, budget);
+
     const report = buildReport(overview.facts, activity, {
       nowMs,
       evidence: overview.evidence,
       stale: overview.stale,
     });
     const trajectory = analyzeTrajectory(activity.commitActivity, activity.releases, nowMs);
+    if (deferredTrajectory && activity.commitActivity === null) {
+      trajectory.deferred = true;
+    }
     const verdict = buildVerdict(verdictInput(overview.facts, activity, report, supplyChain, trajectory, nowMs));
-    return { overview, report, activity, activityErrors: activity.errors, trajectory, supplyChain, verdict };
+    // The budget line must show the LAST spend, not the first:
+    // overview.rateLimit alone predates up to 14 more requests.
+    const latestOverview: OverviewResult = { ...overview, rateLimit: budget.rateLimit };
+    return {
+      overview: latestOverview,
+      report,
+      activity,
+      activityErrors: activity.errors,
+      trajectory,
+      supplyChain,
+      verdict,
+    };
+  }
+
+  /**
+   * Cache-only score summary for the popup (Batch 3). Reads
+   * only the local cache — ZERO network requests, always. The
+   * popup used to run a full analysis (~16 GitHub requests of
+   * the 60/hour budget) just to show a score. Returns null
+   * when no cached repository exists; the popup then says
+   * "open analysis to score" honestly instead of spending.
+   */
+  async getCachedReportSummary(
+    ref: RepoRef,
+    nowMs: number = Date.now(),
+  ): Promise<{ overview: OverviewResult; report: RepositoryReport } | null> {
+    const cachedRepo = await this.cache.getWithTtl<RepositoryFacts>(
+      cacheKeyForRepo(ref.platform, ref.owner, ref.repo),
+      CORE_TTL_MS,
+    );
+    if (!cachedRepo) return null;
+    const cachedLang = await this.cache.getWithTtl<LanguageBreakdown>(
+      cacheKeyForLanguages(ref.platform, ref.owner, ref.repo),
+      LANGUAGES_TTL_MS,
+    );
+    const cachedActivity = await this.cache.getWithTtl<ActivityData>(
+      cacheKeyForActivity(ref.platform, ref.owner, ref.repo),
+      ACTIVITY_TTL_MS,
+    );
+    const activity = cachedActivity
+      ? normalizeActivityData(cachedActivity.entry.value)
+      : emptyActivityData(cachedRepo.entry.value.fetchedAt);
+    const overview = this.buildResult(
+      ref,
+      cachedRepo.entry.value,
+      cachedLang?.entry.value ?? null,
+      {
+        fromCache: true,
+        stale: cachedRepo.stale || (cachedLang?.stale ?? false),
+        languagesError: null,
+        liveError: null,
+        rateLimit: null,
+      },
+    );
+    const report = buildReport(overview.facts, activity, {
+      nowMs,
+      evidence: overview.evidence,
+      stale: overview.stale,
+    });
+    return { overview, report };
   }
 
   /**
@@ -265,9 +394,9 @@ export class RepositoryService {
    */
   async getSupplyChain(
     ref: RepoRef,
-    options: GetOverviewOptions,
-    defaultBranch: string,
+    options: GetOverviewOptions & { budgetOverride?: boolean },
     nowMs: number,
+    budget?: BudgetState,
   ): Promise<SupplyChainData> {
     const provider = getProviderForRef(ref);
     const supplyKey = cacheKeyForSupplyChain(ref.platform, ref.owner, ref.repo);
@@ -284,11 +413,28 @@ export class RepositoryService {
       return cachedGood.entry.value;
     }
 
+    // Budget gate (Batch 3): supply chain costs up to 6 GitHub
+    // requests (root listing + ≤5 manifests). When the window
+    // is exhausted, or fewer than SUPPLY_CHAIN_MIN_REMAINING
+    // requests remain, defer it — cached data if we have it,
+    // an honest deferred/unknown state if not — instead of
+    // spending the last of the budget. An explicit user retry
+    // of this section (budgetOverride) may still spend.
+    if (
+      budget &&
+      !options.budgetOverride &&
+      (budget.limited ||
+        (budget.remaining !== null && budget.remaining < SUPPLY_CHAIN_MIN_REMAINING))
+    ) {
+      if (cachedGood) return cachedGood.entry.value;
+      return deferredSupplyChain(new Date(nowMs).toISOString(), budget.rateLimit);
+    }
+
     options.onProgress?.('supplyChain');
     let data: SupplyChainData;
     try {
       const service = new SupplyChainService(provider);
-      data = await service.analyze(ref, defaultBranch, nowMs);
+      data = await service.analyze(ref, nowMs);
     } catch (error) {
       // A bug or an unexpected failure in the supply-chain path
       // must still not blank the report — unknown, with the error
@@ -300,6 +446,11 @@ export class RepositoryService {
         detail: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
         rateLimit: null,
       });
+    }
+    if (budget) {
+      budget.rateLimit = mergeLatestRateLimit(budget.rateLimit, data.rateLimit);
+      budget.remaining = budget.rateLimit?.remaining ?? budget.remaining;
+      if (budget.remaining !== null && budget.remaining <= 0) budget.limited = true;
     }
     if (data.status === 'unknown') {
       // Never cache a failure: it would pose as a fresh result
@@ -324,7 +475,11 @@ export class RepositoryService {
    *  ETags are not used for activity: the combined entry is one
    *  cache value, and per-endpoint conditional requests would need
    *  per-endpoint cache entries (a Build 5 storage refinement). */
-  private async getActivity(ref: RepoRef, options: GetOverviewOptions): Promise<ActivityData> {
+  private async getActivity(
+    ref: RepoRef,
+    options: GetOverviewOptions,
+    budget: BudgetState,
+  ): Promise<{ activity: ActivityData; deferredTrajectory: boolean }> {
     const provider = getProviderForRef(ref);
     const activityKey = cacheKeyForActivity(ref.platform, ref.owner, ref.repo);
 
@@ -340,25 +495,115 @@ export class RepositoryService {
       cachedActivity = null;
     }
     if (!options.forceRefresh && cached && cachedActivity && !cached.stale) {
-      return cachedActivity;
+      return { activity: cachedActivity, deferredTrajectory: false };
+    }
+
+    type Part = {
+      endpoint: ActivityEndpoint;
+      data: unknown;
+      truncated: boolean;
+      error: ProviderErrorData | null;
+      rateLimit: RateLimitInfo | null;
+    };
+    const deferredPart = (endpoint: ActivityEndpoint, label: string): Part => ({
+      endpoint,
+      data: null,
+      truncated: false,
+      error: deferredError(label, budget.rateLimit),
+      rateLimit: budget.rateLimit,
+    });
+
+    // Window already exhausted: firing live activity fetches
+    // cannot succeed and only delays the honest answer. Serve
+    // the cached samples (labelled by their fetchedAt) or an
+    // all-unknown activity with deferred errors (Batch 3).
+    if (budget.limited) {
+      if (cachedActivity) {
+        return {
+          activity: cachedActivity,
+          deferredTrajectory: cachedActivity.commitActivity === null,
+        };
+      }
+      const activity = emptyActivityData(new Date().toISOString());
+      const labels: Record<ActivityEndpoint, string> = {
+        contributors: 'Contributors',
+        commits: 'Commits',
+        releases: 'Releases',
+        issues: 'Issues',
+        pulls: 'Pull requests',
+        communityProfile: 'Community profile',
+        ci: 'CI presence',
+        commitActivity: 'Trajectory',
+      };
+      for (const endpoint of Object.keys(labels) as ActivityEndpoint[]) {
+        activity.errors[endpoint] = deferredError(labels[endpoint], budget.rateLimit);
+      }
+      return { activity, deferredTrajectory: true };
     }
 
     options.onProgress?.('activity');
     const sinceIso = new Date(Date.now() - 90 * 86_400_000).toISOString();
 
-    const results = await Promise.all([
-      this.fetchActivityPart('contributors', () => provider.getContributors(ref)),
-      this.fetchActivityPart('commits', () => provider.getCommits(ref, { sinceIso })),
-      this.fetchActivityPart('releases', () => provider.getReleases(ref)),
-      this.fetchActivityPart('issues', () => provider.getIssues(ref)),
-      this.fetchActivityPart('pulls', () => provider.getPulls(ref)),
-      this.fetchActivityPart('communityProfile', () => provider.getCommunityProfile(ref)),
-      this.fetchActivityPart('ci', () => provider.getCiPresence(ref)),
-      // 0.3.0 — 52-week commit activity for the trajectory. Same
-      // failure isolation: a 202 that never resolves, or any other
-      // failure, yields a null sample (trajectory "unknown").
-      this.fetchActivityPart('commitActivity', () => provider.getCommitActivity(ref)),
-    ]);
+    // Core activity first, concurrency-capped, with a budget
+    // gate before each launch: once the reported remaining
+    // hits zero (or a rate-limit failure is observed), the
+    // endpoints not yet launched are deferred, not fired.
+    const coreTasks: { endpoint: ActivityEndpoint; label: string; run: () => Promise<Part> }[] = [
+      { endpoint: 'contributors', label: 'Contributors', run: () => this.fetchActivityPart('contributors', () => provider.getContributors(ref)) },
+      { endpoint: 'commits', label: 'Commits', run: () => this.fetchActivityPart('commits', () => provider.getCommits(ref, { sinceIso })) },
+      { endpoint: 'releases', label: 'Releases', run: () => this.fetchActivityPart('releases', () => provider.getReleases(ref)) },
+      { endpoint: 'issues', label: 'Issues', run: () => this.fetchActivityPart('issues', () => provider.getIssues(ref)) },
+      { endpoint: 'pulls', label: 'Pull requests', run: () => this.fetchActivityPart('pulls', () => provider.getPulls(ref)) },
+      { endpoint: 'communityProfile', label: 'Community profile', run: () => this.fetchActivityPart('communityProfile', () => provider.getCommunityProfile(ref)) },
+      { endpoint: 'ci', label: 'CI presence', run: () => this.fetchActivityPart('ci', () => provider.getCiPresence(ref)) },
+    ];
+    const coreResults: Part[] = new Array(coreTasks.length) as Part[];
+    let nextTask = 0;
+    const noteBudget = (part: Part) => {
+      budget.rateLimit = mergeLatestRateLimit(budget.rateLimit, part.rateLimit);
+      budget.remaining = budget.rateLimit?.remaining ?? budget.remaining;
+      if (
+        (budget.remaining !== null && budget.remaining <= 0) ||
+        part.error?.code === 'RATE_LIMITED'
+      ) {
+        budget.limited = true;
+      }
+    };
+    const worker = async () => {
+      while (nextTask < coreTasks.length) {
+        const index = nextTask++;
+        const task = coreTasks[index] as (typeof coreTasks)[number];
+        if (budget.limited || (budget.remaining !== null && budget.remaining <= 0)) {
+          coreResults[index] = deferredPart(task.endpoint, task.label);
+          continue;
+        }
+        const part = await task.run();
+        noteBudget(part);
+        coreResults[index] = part;
+      }
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(ACTIVITY_CONCURRENCY, coreTasks.length) }, () => worker()),
+    );
+
+    // Trajectory is secondary: it runs only when enough budget
+    // remains after the core stage (see thresholds). Deferred
+    // keeps any cached sample; with none, the trend is unknown.
+    let commitPart: Part;
+    let deferredTrajectory = false;
+    if (
+      budget.limited ||
+      (budget.remaining !== null && budget.remaining < TRAJECTORY_MIN_REMAINING)
+    ) {
+      deferredTrajectory = true;
+      commitPart = deferredPart('commitActivity', 'Trajectory');
+    } else {
+      commitPart = await this.fetchActivityPart('commitActivity', () =>
+        provider.getCommitActivity(ref),
+      );
+      noteBudget(commitPart);
+    }
+    const results = [...coreResults, commitPart];
 
     const fetchedAt = new Date().toISOString();
     const errors = Object.fromEntries(
@@ -376,20 +621,20 @@ export class RepositoryService {
       results.some((r, i) => r.error !== null && activitySamples(cachedActivity as ActivityData)[i] !== null);
 
     const activity: ActivityData = {
-      contributors: pick(results[0], cachedActivity?.contributors ?? null) as ActivityData['contributors'],
-      commits: pick(results[1], cachedActivity?.commits ?? null) as ActivityData['commits'],
-      releases: pick(results[2], cachedActivity?.releases ?? null) as ActivityData['releases'],
-      issues: pick(results[3], cachedActivity?.issues ?? null) as ActivityData['issues'],
-      pulls: pick(results[4], cachedActivity?.pulls ?? null) as ActivityData['pulls'],
-      communityProfile: pick(results[5], cachedActivity?.communityProfile ?? null) as ActivityData['communityProfile'],
-      ciWorkflowsPresent: pick(results[6], cachedActivity?.ciWorkflowsPresent ?? null) as ActivityData['ciWorkflowsPresent'],
-      commitActivity: pick(results[7], cachedActivity?.commitActivity ?? null) as ActivityData['commitActivity'],
+      contributors: pick(results[0] as never, cachedActivity?.contributors ?? null) as ActivityData['contributors'],
+      commits: pick(results[1] as never, cachedActivity?.commits ?? null) as ActivityData['commits'],
+      releases: pick(results[2] as never, cachedActivity?.releases ?? null) as ActivityData['releases'],
+      issues: pick(results[3] as never, cachedActivity?.issues ?? null) as ActivityData['issues'],
+      pulls: pick(results[4] as never, cachedActivity?.pulls ?? null) as ActivityData['pulls'],
+      communityProfile: pick(results[5] as never, cachedActivity?.communityProfile ?? null) as ActivityData['communityProfile'],
+      ciWorkflowsPresent: pick(results[6] as never, cachedActivity?.ciWorkflowsPresent ?? null) as ActivityData['ciWorkflowsPresent'],
+      commitActivity: pick(results[7] as never, cachedActivity?.commitActivity ?? null) as ActivityData['commitActivity'],
       truncated: {
-        contributors: results[0].error ? (cachedActivity?.truncated.contributors ?? false) : results[0].truncated,
-        commits: results[1].error ? (cachedActivity?.truncated.commits ?? false) : results[1].truncated,
-        releases: results[2].error ? (cachedActivity?.truncated.releases ?? false) : results[2].truncated,
-        issues: results[3].error ? (cachedActivity?.truncated.issues ?? false) : results[3].truncated,
-        pulls: results[4].error ? (cachedActivity?.truncated.pulls ?? false) : results[4].truncated,
+        contributors: results[0]?.error ? (cachedActivity?.truncated.contributors ?? false) : (results[0]?.truncated ?? false),
+        commits: results[1]?.error ? (cachedActivity?.truncated.commits ?? false) : (results[1]?.truncated ?? false),
+        releases: results[2]?.error ? (cachedActivity?.truncated.releases ?? false) : (results[2]?.truncated ?? false),
+        issues: results[3]?.error ? (cachedActivity?.truncated.issues ?? false) : (results[3]?.truncated ?? false),
+        pulls: results[4]?.error ? (cachedActivity?.truncated.pulls ?? false) : (results[4]?.truncated ?? false),
       },
       errors,
       // When any sample came from the cache, the honest fetch
@@ -398,15 +643,13 @@ export class RepositoryService {
       fetchedAt: usedCachedSample && cachedActivity ? cachedActivity.fetchedAt : fetchedAt,
     };
 
-    // Cache only a complete success. A partial or failed result
-    // is returned (merged with cached samples above) but never
-    // written over the previous entry: caching it would pose as
-    // fresh for 45 minutes and stop the missing endpoints from
-    // being retried on the next open.
+    // Cache only a complete success. A partial, failed or
+    // deferred result is returned (merged with cached samples
+    // above) but never written over the previous entry.
     if (!failed) {
       await this.cache.set(activityKey, { value: activity, fetchedAt, etag: null });
     }
-    return activity;
+    return { activity, deferredTrajectory };
   }
 
   /** One activity endpoint, failure-isolated. Non-ProviderError
@@ -415,13 +658,25 @@ export class RepositoryService {
   private async fetchActivityPart<T>(
     endpoint: ActivityEndpoint,
     fetchFn: () => Promise<ProviderFetchResult<T>>,
-  ): Promise<{ endpoint: ActivityEndpoint; data: T | null; truncated: boolean; error: ProviderErrorData | null }> {
+  ): Promise<{
+    endpoint: ActivityEndpoint;
+    data: T | null;
+    truncated: boolean;
+    error: ProviderErrorData | null;
+    rateLimit: RateLimitInfo | null;
+  }> {
     try {
       const res = await fetchFn();
-      return { endpoint, data: res.data, truncated: res.truncated ?? false, error: null };
+      return {
+        endpoint,
+        data: res.data,
+        truncated: res.truncated ?? false,
+        error: null,
+        rateLimit: res.rateLimit,
+      };
     } catch (error) {
       if (error instanceof ProviderError) {
-        return { endpoint, data: null, truncated: false, error: toErrorData(error) };
+        return { endpoint, data: null, truncated: false, error: toErrorData(error), rateLimit: error.rateLimit };
       }
       throw error;
     }

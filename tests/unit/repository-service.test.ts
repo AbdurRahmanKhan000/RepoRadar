@@ -185,6 +185,13 @@ describe('RepositoryService', () => {
         rateLimit: { limit: 60, remaining: 0, resetAtMs, retryAfterMs: null, retryAtMs: null, source: 'test' },
       }),
     );
+    // Languages fetches in parallel with the repo (Batch 3).
+    fakeProvider.getLanguages.mockRejectedValue(
+      new ProviderError('RATE_LIMITED', 'GitHub API rate limit reached.', {
+        status: 403,
+        rateLimit: { limit: 60, remaining: 0, resetAtMs, retryAfterMs: null, retryAtMs: null, source: 'test' },
+      }),
+    );
     const result = await service.getOverview(ref);
     expect(result.stale).toBe(true);
     expect(result.liveError?.code).toBe('RATE_LIMITED');

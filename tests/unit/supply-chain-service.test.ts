@@ -79,13 +79,13 @@ function makeFetch(opts: {
   });
 }
 
-function mockProvider(treePaths: string[], files: Record<string, string>, treeFails = false) {
+function mockProvider(rootPaths: string[], files: Record<string, string>, listingFails = false) {
   return {
-    getRepoTree: vi.fn(async () => {
-      if (treeFails) throw new ProviderError('NETWORK_ERROR', 'tree unreachable');
+    getRootListing: vi.fn(async () => {
+      if (listingFails) throw new ProviderError('NETWORK_ERROR', 'root listing unreachable');
       return {
         data: {
-          entries: treePaths.map((path) => ({ path, type: 'blob' })),
+          entries: rootPaths.map((path) => ({ path, type: 'file' })),
           truncated: false,
         },
         etag: null,
@@ -125,7 +125,7 @@ describe('SupplyChainService', () => {
       depsDev: { lodash: '2026-06-01T00:00:00Z', react: '2026-09-01T00:00:00Z', vitest: '2026-10-01T00:00:00Z' },
     });
     const provider = mockProvider(['package.json', 'package-lock.json'], { 'package.json': PACKAGE_JSON });
-    const result = await makeService(provider, fetchFn).analyze(ref, 'main', FIXED_NOW);
+    const result = await makeService(provider, fetchFn).analyze(ref, FIXED_NOW);
     expect(result.status).toBe('ok');
     expect(result.riskScore).toBe(100);
     expect(result.riskLabel).toBe('low');
@@ -157,7 +157,7 @@ describe('SupplyChainService', () => {
       depsDev: { lodash: '2020-01-01T00:00:00Z', react: '2026-09-01T00:00:00Z', vitest: '2026-10-01T00:00:00Z' },
     });
     const provider = mockProvider(['package.json'], { 'package.json': PACKAGE_JSON });
-    const result = await makeService(provider, fetchFn).analyze(ref, 'main', FIXED_NOW);
+    const result = await makeService(provider, fetchFn).analyze(ref, FIXED_NOW);
     expect(result.status).toBe('ok');
     expect(result.totalVulnerabilities).toBe(2);
     expect(result.vulnerableDeps).toBe(1);
@@ -188,7 +188,7 @@ describe('SupplyChainService', () => {
       depsDev: { lodash: '2026-06-01T00:00:00Z', react: '2026-09-01T00:00:00Z', vitest: '2026-10-01T00:00:00Z' },
     });
     const provider = mockProvider(['package.json', 'package-lock.json'], { 'package.json': PACKAGE_JSON });
-    const result = await makeService(provider, fetchFn).analyze(ref, 'main', FIXED_NOW);
+    const result = await makeService(provider, fetchFn).analyze(ref, FIXED_NOW);
     expect(result.status).toBe('ok');
     expect(result.vulnerabilities).toHaveLength(1);
     expect(result.vulnerabilities[0]).toMatchObject({
@@ -202,7 +202,7 @@ describe('SupplyChainService', () => {
   it('reports no-manifest when the tree has no supported manifest', async () => {
     const fetchFn = makeFetch();
     const provider = mockProvider(['README.md', 'index.js'], {});
-    const result = await makeService(provider, fetchFn).analyze(ref, 'main', FIXED_NOW);
+    const result = await makeService(provider, fetchFn).analyze(ref, FIXED_NOW);
     expect(result.status).toBe('no-manifest');
     expect(result.riskScore).toBeNull();
     expect(fetchFn).not.toHaveBeenCalled();
@@ -211,7 +211,7 @@ describe('SupplyChainService', () => {
   it('returns unknown when the tree fetch fails', async () => {
     const fetchFn = makeFetch();
     const provider = mockProvider([], {}, true);
-    const result = await makeService(provider, fetchFn).analyze(ref, 'main', FIXED_NOW);
+    const result = await makeService(provider, fetchFn).analyze(ref, FIXED_NOW);
     expect(result.status).toBe('unknown');
     expect(result.error?.code).toBe('NETWORK_ERROR');
   });
@@ -219,7 +219,7 @@ describe('SupplyChainService', () => {
   it('returns unknown (keeping parsed deps) when OSV fails', async () => {
     const fetchFn = makeFetch({ osvFails: true });
     const provider = mockProvider(['package.json'], { 'package.json': PACKAGE_JSON });
-    const result = await makeService(provider, fetchFn).analyze(ref, 'main', FIXED_NOW);
+    const result = await makeService(provider, fetchFn).analyze(ref, FIXED_NOW);
     expect(result.status).toBe('unknown');
     expect(result.riskScore).toBeNull();
     expect(result.depsScanned).toBe(3);
@@ -234,7 +234,7 @@ describe('SupplyChainService', () => {
     const provider = mockProvider(['package.json', 'requirements.txt'], {
       'requirements.txt': 'requests==2.31.0\n',
     });
-    const result = await makeService(provider, fetchFn).analyze(ref, 'main', FIXED_NOW);
+    const result = await makeService(provider, fetchFn).analyze(ref, FIXED_NOW);
     expect(result.status).toBe('ok');
     expect(result.depsScanned).toBe(1);
     expect(result.dependencies[0]?.name).toBe('requests');
@@ -244,7 +244,7 @@ describe('SupplyChainService', () => {
   it('never counts a deps.dev 404 as abandoned', async () => {
     const fetchFn = makeFetch({ depsDev: {} });
     const provider = mockProvider(['package.json'], { 'package.json': PACKAGE_JSON });
-    const result = await makeService(provider, fetchFn).analyze(ref, 'main', FIXED_NOW);
+    const result = await makeService(provider, fetchFn).analyze(ref, FIXED_NOW);
     expect(result.status).toBe('ok');
     expect(result.abandonedDeps).toBeNull();
     expect(result.dependencies.every((d) => d.abandoned === null)).toBe(true);
@@ -257,7 +257,7 @@ describe('SupplyChainService', () => {
     const provider = mockProvider(['package.json'], {
       'package.json': JSON.stringify({ dependencies: many }),
     });
-    const result = await makeService(provider, fetchFn).analyze(ref, 'main', FIXED_NOW);
+    const result = await makeService(provider, fetchFn).analyze(ref, FIXED_NOW);
     expect(result.depsScanned).toBe(50);
     expect(result.truncated).toBe(true);
   });

@@ -150,8 +150,8 @@ export const GitHubContentsSchema = z.array(
 
 export type GitHubContents = z.infer<typeof GitHubContentsSchema>;
 
-// --- 0.3.0: commit activity (trajectory), git tree + file
-// contents (supply chain). ---
+// --- 0.3.0: commit activity (trajectory) + file contents
+// (supply chain). Root listing reuses GitHubContentsSchema. ---
 
 /** GET /stats/commit_activity: 52 weeks of {total, week (Unix
  *  seconds), days[7]}. A 202 ("still computing") returns {} —
@@ -168,26 +168,6 @@ export const GitHubCommitActivitySchema = z.array(
 );
 
 export type GitHubCommitActivity = z.infer<typeof GitHubCommitActivitySchema>;
-
-/** GET /git/trees/{branch}?recursive=1: every path in the repo.
- *  `truncated` means GitHub capped the listing — manifest
- *  discovery may have missed files, and the evidence says so. */
-export const GitHubTreeSchema = z
-  .object({
-    tree: z.array(
-      z
-        .object({
-          path: z.string(),
-          type: z.string(),
-          sha: z.string(),
-        })
-        .passthrough(),
-    ),
-    truncated: z.boolean(),
-  })
-  .passthrough();
-
-export type GitHubTree = z.infer<typeof GitHubTreeSchema>;
 
 /** GET /contents/{path} for a single file: base64 content. A
  *  directory listing (array) fails this schema — the caller

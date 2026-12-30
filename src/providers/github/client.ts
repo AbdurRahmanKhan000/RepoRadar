@@ -26,7 +26,14 @@ import { isRateLimitExhausted, parseRateLimit } from '../../api/rate-limit';
 export interface GitHubRequestOptions {
   etag?: string;
   signal?: AbortSignal;
+  /** Per-request timeout in ms. A hung request must not hang the
+   *  panel forever (Batch 3); defaults to REQUEST_TIMEOUT_MS. */
+  timeoutMs?: number;
 }
+
+/** Default per-request timeout: generous for a slow connection,
+ *  finite so the panel always settles into an honest state. */
+export const REQUEST_TIMEOUT_MS = 15_000;
 
 export interface GitHubResponse<T> {
   data: T;
@@ -149,12 +156,31 @@ export class GitHubApiClient {
     if (options.etag) headers.set('If-None-Match', options.etag);
 
     let response: Response;
+    // Every request carries a timeout signal, combined with any
+    // caller signal. Without it a hung connection hangs the
+    // panel with no error and no way out (Batch 3).
+    const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const signal = options.signal
+      ? AbortSignal.any([options.signal, timeoutSignal])
+      : timeoutSignal;
     try {
       response = await this.fetchFn(`${this.apiBase}${path}`, {
         headers,
-        signal: options.signal,
+        signal,
       });
     } catch (error) {
+      if (timeoutSignal.aborted && !(options.signal?.aborted ?? false)) {
+        // Our timeout fired, not the caller's cancellation. A
+        // timeout is not retried (UNKNOWN with no status): the
+        // connection already proved it cannot answer in time,
+        // and retrying would triple the wait.
+        throw new ProviderError(
+          'UNKNOWN',
+          `GitHub did not respond within ${Math.round(timeoutMs / 1000)} seconds. Check your connection and try again.`,
+          { detail: `TimeoutError: no response within ${timeoutMs}ms` },
+        );
+      }
       if (error instanceof Error && error.name === 'AbortError') throw error;
       // Keep the raw failure: without it a NETWORK_ERROR is a dead
       // end — the panel cannot tell a blocked api.github.com from a

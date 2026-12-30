@@ -124,15 +124,39 @@ export default defineBackground(() => {
       return true;
     }
 
+    if (type === 'GET_CACHED_REPORT_SUMMARY') {
+      // Batch 3 — the popup is cache-only: it must never spend
+      // GitHub budget just to show a score. This reads local
+      // cache only and replies null when nothing is cached.
+      const { owner, repo } = message as { owner: string; repo: string };
+      void (async () => {
+        const provider = getProviderForHost('github.com');
+        const ref: RepoRef = { platform: provider.platform, host: 'github.com', owner, repo };
+        const summary = await service.getCachedReportSummary(ref).catch(() => null);
+        sendResponse({
+          type: 'CACHED_REPORT_SUMMARY',
+          overview: summary?.overview ?? null,
+          report: summary?.report ?? null,
+        });
+      })();
+      return true;
+    }
+
     if (type === 'RETRY_SUPPLY_CHAIN') {
       // 0.3.0 — retry just the supply-chain section (fresh OSV /
       // deps.dev lookups, cache bypassed). Never throws: the
       // service returns an 'unknown' result on failure.
-      const { owner, repo, branch } = message as { owner: string; repo: string; branch: string };
+      const { owner, repo } = message as { owner: string; repo: string; branch: string };
       void (async () => {
         const provider = getProviderForHost('github.com');
         const ref: RepoRef = { platform: provider.platform, host: 'github.com', owner, repo };
-        const supplyChain = await service.getSupplyChain(ref, { forceRefresh: true }, branch, Date.now());
+        // Explicit user retry of this section may spend budget
+        // even when an automatic analysis would defer it.
+        const supplyChain = await service.getSupplyChain(
+          ref,
+          { forceRefresh: true, budgetOverride: true },
+          Date.now(),
+        );
         sendResponse({ type: 'SUPPLY_CHAIN_RESULT', supplyChain });
       })();
       return true;

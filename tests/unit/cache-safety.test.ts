@@ -31,7 +31,7 @@ const fakeProvider = vi.hoisted(() => ({
   getCommunityProfile: vi.fn(),
   getCiPresence: vi.fn(),
   getCommitActivity: vi.fn(),
-  getRepoTree: vi.fn(),
+  getRootListing: vi.fn(),
   getFileContent: vi.fn(),
 }));
 
@@ -69,7 +69,7 @@ function setup() {
   fakeProvider.getCommunityProfile.mockResolvedValue(fetchResult(activity.communityProfile));
   fakeProvider.getCiPresence.mockResolvedValue(fetchResult(activity.ciWorkflowsPresent));
   fakeProvider.getCommitActivity.mockResolvedValue(fetchResult(activity.commitActivity));
-  fakeProvider.getRepoTree.mockResolvedValue(fetchResult({ entries: [], truncated: false }));
+  fakeProvider.getRootListing.mockResolvedValue(fetchResult({ entries: [], truncated: false }));
   fakeProvider.getFileContent.mockRejectedValue(new ProviderError('NOT_FOUND', 'no file'));
   const cache = new InMemoryCache();
   return { cache, service: new RepositoryService(cache), facts, activity };
@@ -228,8 +228,8 @@ describe('supply-chain cache safety (findings 6, 7)', () => {
 
   it('does not cache an unknown result; the next open retries', async () => {
     const { cache, service } = setup();
-    fakeProvider.getRepoTree.mockRejectedValue(new ProviderError('RATE_LIMITED', 'limited', { status: 403 }));
-    const data = await service.getSupplyChain(ref, {}, 'main', Date.now());
+    fakeProvider.getRootListing.mockRejectedValue(new ProviderError('RATE_LIMITED', 'limited', { status: 403 }));
+    const data = await service.getSupplyChain(ref, {}, Date.now());
     expect(data.status).toBe('unknown');
     expect(await cache.get(cacheKeyForSupplyChain('github', 'test', 'repo'))).toBeNull();
   });
@@ -239,8 +239,8 @@ describe('supply-chain cache safety (findings 6, 7)', () => {
     await cache.set(cacheKeyForSupplyChain('github', 'test', 'repo'), {
       value: good, fetchedAt: good.fetchedAt, etag: null,
     });
-    fakeProvider.getRepoTree.mockRejectedValue(new ProviderError('RATE_LIMITED', 'limited', { status: 403 }));
-    const data = await service.getSupplyChain(ref, { forceRefresh: true }, 'main', Date.now());
+    fakeProvider.getRootListing.mockRejectedValue(new ProviderError('RATE_LIMITED', 'limited', { status: 403 }));
+    const data = await service.getSupplyChain(ref, { forceRefresh: true }, Date.now());
     expect(data.status).toBe('no-manifest');
     expect(data.fetchedAt).toBe(good.fetchedAt);
     const entry = await cache.get(cacheKeyForSupplyChain('github', 'test', 'repo'));
@@ -253,9 +253,9 @@ describe('supply-chain cache safety (findings 6, 7)', () => {
     await cache.set(cacheKeyForSupplyChain('github', 'test', 'repo'), {
       value: unknownSupplyChain(now, null), fetchedAt: now, etag: null,
     });
-    const data = await service.getSupplyChain(ref, {}, 'main', Date.now());
+    const data = await service.getSupplyChain(ref, {}, Date.now());
     expect(data.status).toBe('no-manifest');
-    expect(fakeProvider.getRepoTree).toHaveBeenCalledTimes(1);
+    expect(fakeProvider.getRootListing).toHaveBeenCalledTimes(1);
   });
 });
 

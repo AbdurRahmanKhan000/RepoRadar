@@ -13,7 +13,7 @@ import {
 
 // Same registry-stub pattern as repository-service.test.ts, extended
 // with the Build 3 activity methods and the 0.3.0 methods
-// (commit activity, git tree, file contents).
+// (commit activity, root listing, file contents).
 const fakeProvider = vi.hoisted(() => ({
   platform: 'github',
   hosts: ['github.com'],
@@ -29,7 +29,7 @@ const fakeProvider = vi.hoisted(() => ({
   getCommunityProfile: vi.fn(),
   getCiPresence: vi.fn(),
   getCommitActivity: vi.fn(),
-  getRepoTree: vi.fn(),
+  getRootListing: vi.fn(),
   getFileContent: vi.fn(),
 }));
 
@@ -75,7 +75,7 @@ function setupActive() {
   fakeProvider.getCommunityProfile.mockReset();
   fakeProvider.getCiPresence.mockReset();
   fakeProvider.getCommitActivity.mockReset();
-  fakeProvider.getRepoTree.mockReset();
+  fakeProvider.getRootListing.mockReset();
   fakeProvider.getFileContent.mockReset();
   fakeProvider.getRepository.mockResolvedValue(fetchResult(facts));
   fakeProvider.getLanguages.mockResolvedValue(fetchResult(languages));
@@ -90,7 +90,7 @@ function setupActive() {
   // manifests (supply chain no-manifest) by default; tests that
   // need them override the mocks after setupActive().
   fakeProvider.getCommitActivity.mockResolvedValue(fetchResult(null));
-  fakeProvider.getRepoTree.mockResolvedValue(
+  fakeProvider.getRootListing.mockResolvedValue(
     fetchResult({ entries: [], truncated: false }),
   );
   fakeProvider.getFileContent.mockRejectedValue(new ProviderError('NOT_FOUND', 'no file'));
@@ -204,7 +204,7 @@ describe('RepositoryService.getReport', () => {
     fakeProvider.getCommunityProfile.mockReset();
     fakeProvider.getCiPresence.mockReset();
     fakeProvider.getCommitActivity.mockReset();
-    fakeProvider.getRepoTree.mockReset();
+    fakeProvider.getRootListing.mockReset();
     fakeProvider.getFileContent.mockReset();
     fakeProvider.getRepository.mockRejectedValue(new ProviderError('NETWORK_ERROR', 'offline'));
     fakeProvider.getLanguages.mockResolvedValue(
@@ -218,7 +218,7 @@ describe('RepositoryService.getReport', () => {
     fakeProvider.getCommunityProfile.mockResolvedValue(fetchResult(activity.communityProfile));
     fakeProvider.getCiPresence.mockResolvedValue(fetchResult(activity.ciWorkflowsPresent));
     fakeProvider.getCommitActivity.mockResolvedValue(fetchResult(null));
-    fakeProvider.getRepoTree.mockResolvedValue(fetchResult({ entries: [], truncated: false }));
+    fakeProvider.getRootListing.mockResolvedValue(fetchResult({ entries: [], truncated: false }));
     fakeProvider.getFileContent.mockRejectedValue(new ProviderError('NOT_FOUND', 'no file'));
     const { overview, report } = await service.getReport(ref, { nowMs: FIXED_NOW });
     expect(overview.stale).toBe(true);
@@ -300,7 +300,7 @@ describe('RepositoryService.getReport', () => {
       fetchedAt: freshAt,
       etag: null,
     });
-    fakeProvider.getRepoTree.mockResolvedValue(fetchResult({ entries: [], truncated: false }));
+    fakeProvider.getRootListing.mockResolvedValue(fetchResult({ entries: [], truncated: false }));
     fakeProvider.getFileContent.mockRejectedValue(new ProviderError('NOT_FOUND', 'no file'));
     const { report, trajectory, activity: readBack } = await service.getReport(ref, {
       nowMs: FIXED_NOW,

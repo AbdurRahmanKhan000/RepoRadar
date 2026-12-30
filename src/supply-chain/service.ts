@@ -2,8 +2,11 @@
 // One analysis, step by step, each step failure-isolated so a
 // failed endpoint yields "unknown" for its part only — never a
 // blank report and never a guessed score:
-//   1. One git-tree request finds the manifests (cap 5) and
-//      whether a package-lock.json exists.
+//   1. One root-listing request finds the manifests (cap 5) and
+//      whether a package-lock.json exists. (Batch 3 replaced the
+//      recursive git tree: only root manifests are read, so
+//      downloading every path in the repo was pure waste, and
+//      its silent truncation could make "no manifest" false.)
 //   2. Each manifest is fetched (contents API) and parsed;
 //      a failed manifest is skipped, the others still count.
 //   3. ONE OSV querybatch covers every dependency that pins a
@@ -15,10 +18,12 @@
 //   5. The deterministic risk score is computed from what is
 //      known. Unknown release dates never count as abandoned.
 
+import { mergeLatestRateLimit } from '../api/rate-limit';
 import {
   ProviderError,
   toErrorData,
   type ProviderErrorData,
+  type RateLimitInfo,
   type RepoRef,
 } from '../domain/repository';
 import type { RepoProvider } from '../providers/types';
@@ -55,6 +60,27 @@ export function unknownSupplyChain(
     truncated: false,
     error,
     fetchedAt,
+    rateLimit: error?.rateLimit ?? null,
+  };
+}
+
+/** The deferred result: the check deliberately did not run, to
+ *  save GitHub request budget (Batch 3). Unknown, never zero,
+ *  and labelled so the UI can say "refresh later". */
+export function deferredSupplyChain(
+  fetchedAt: string,
+  rateLimit: RateLimitInfo | null,
+): SupplyChainData {
+  return {
+    ...unknownSupplyChain(fetchedAt, {
+      code: 'RATE_LIMITED',
+      message: 'Supply-chain check deferred to save GitHub budget — refresh later.',
+      status: null,
+      detail: null,
+      rateLimit,
+    }),
+    deferred: true,
+    rateLimit,
   };
 }
 
@@ -69,14 +95,18 @@ export class SupplyChainService {
     this.depsDev = depsDev ?? new DepsDevClient();
   }
 
-  async analyze(ref: RepoRef, defaultBranch: string, nowMs: number): Promise<SupplyChainData> {
+  async analyze(ref: RepoRef, nowMs: number): Promise<SupplyChainData> {
     const fetchedAt = new Date(nowMs).toISOString();
 
-    // --- 1. Manifest discovery: one recursive tree request. ---
-    let treePaths: string[];
+    // --- 1. Manifest discovery: one root-listing request. ---
+    let rootPaths: string[];
+    let listingTruncated = false;
+    let rateLimit: RateLimitInfo | null = null;
     try {
-      const tree = await this.provider.getRepoTree(ref, defaultBranch);
-      treePaths = tree.data.entries.filter((e) => e.type === 'blob').map((e) => e.path);
+      const listing = await this.provider.getRootListing(ref);
+      rateLimit = listing.rateLimit;
+      listingTruncated = listing.data.truncated;
+      rootPaths = listing.data.entries.filter((e) => e.type === 'file').map((e) => e.path);
     } catch (error) {
       if (error instanceof ProviderError) {
         return unknownSupplyChain(fetchedAt, toErrorData(error));
@@ -84,8 +114,23 @@ export class SupplyChainService {
       throw error;
     }
 
-    const manifests = findManifests(treePaths).slice(0, MAX_MANIFESTS);
-    const hasLockfile = hasNpmLockfile(treePaths);
+    const manifests = findManifests(rootPaths).slice(0, MAX_MANIFESTS);
+    const hasLockfile = hasNpmLockfile(rootPaths);
+    if (manifests.length === 0 && listingTruncated) {
+      // The listing was capped, so "no manifest" would be a
+      // guess. Unknown is the honest result.
+      return {
+        ...unknownSupplyChain(fetchedAt, {
+          code: 'UNKNOWN',
+          message: 'Repository root listing was truncated; dependency manifests could not be ruled out.',
+          status: null,
+          detail: null,
+          rateLimit,
+        }),
+        truncated: true,
+        rateLimit,
+      };
+    }
     if (manifests.length === 0) {
       return {
         status: 'no-manifest',
@@ -99,18 +144,27 @@ export class SupplyChainService {
         totalVulnerabilities: 0,
         abandonedDeps: null,
         hasLockfile,
-        truncated: false,
+        truncated: listingTruncated,
         error: null,
         fetchedAt,
+        rateLimit,
       };
     }
 
     // --- 2. Fetch + parse each manifest, failure-isolated. ---
     const dependencies: DependencyInfo[] = [];
-    let truncated = false;
+    let truncated = listingTruncated;
     for (const manifest of manifests) {
+      // Budget gate: if the listing (or a previous manifest)
+      // reported an exhausted window, further manifest fetches
+      // cannot succeed — defer the rest honestly instead of
+      // spending requests that are guaranteed to fail.
+      if (rateLimit?.remaining !== null && rateLimit?.remaining !== undefined && rateLimit.remaining <= 0) {
+        return { ...deferredSupplyChain(fetchedAt, rateLimit), manifests, hasLockfile };
+      }
       try {
         const res = await this.provider.getFileContent(ref, manifest.path);
+        rateLimit = mergeLatestRateLimit(rateLimit, res.rateLimit);
         const parsed = parseManifest(manifest.ecosystem, res.data, manifest.path);
         manifest.depCount = parsed.length;
         for (const dep of parsed) {
@@ -156,6 +210,7 @@ export class SupplyChainService {
           truncated,
           error: toErrorData(error),
           fetchedAt,
+          rateLimit,
         };
       }
       throw error;
@@ -219,6 +274,7 @@ export class SupplyChainService {
       truncated,
       error: null,
       fetchedAt,
+      rateLimit,
     };
   }
 }

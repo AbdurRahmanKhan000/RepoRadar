@@ -1,9 +1,8 @@
 import { useEffect, useState } from 'react';
 
 import { gradeLabel } from '../../src/analysis/scoring';
-import type { ActivityData } from '../../src/domain/activity';
 import type { RepositoryReport } from '../../src/domain/report';
-import type { OverviewResult, ProviderErrorData } from '../../src/domain/repository';
+import type { OverviewResult } from '../../src/domain/repository';
 import { APP_NAME } from '../../src/shared/constants';
 import { repoUrl } from '../../src/shared/repo-url';
 import { useTheme } from '../../src/shared/theme';
@@ -25,7 +24,8 @@ const chromeLocalStore = {
 type ScoreState =
   | { status: 'idle' }
   | { status: 'loading' }
-  | { status: 'ready'; report: RepositoryReport }
+  | { status: 'ready'; report: RepositoryReport; fetchedAt: string; stale: boolean }
+  | { status: 'not-cached' }
   | { status: 'unavailable' };
 
 function confidenceLabel(confidence: RepositoryReport['confidence']): string {
@@ -64,26 +64,33 @@ function App() {
     return () => browser.storage.onChanged.removeListener(onStorage);
   }, []);
 
-  // Score summary from the cache-first analysis (no force refresh):
-  // when the side panel already analysed this repo, the summary
-  // appears here without extra API calls. A failure simply hides
-  // the summary — the popup stays usable.
+  // Score summary is CACHE-ONLY (Batch 3): the popup used to run
+  // a full analysis (~16 GitHub requests of the 60/hour budget)
+  // just to show this line. Now it reads the local cache through
+  // the background worker and spends zero requests; with nothing
+  // cached it says so and points at Open analysis.
   useEffect(() => {
     if (!lastRepo) return;
     setScore({ status: 'loading' });
     setAnalysis(null);
     let cancelled = false;
     void browser.runtime
-      .sendMessage({ type: 'ANALYZE_REPOSITORY', owner: lastRepo.owner, repo: lastRepo.repo })
+      .sendMessage({ type: 'GET_CACHED_REPORT_SUMMARY', owner: lastRepo.owner, repo: lastRepo.repo })
       .then((response: unknown) => {
         if (cancelled) return;
         const res = response as
-          | { type: 'ANALYSIS_COMPLETE'; overview: OverviewResult; report: RepositoryReport; activity: ActivityData }
-          | { type: 'ANALYSIS_ERROR'; code: ProviderErrorData['code']; message: string }
+          | { type: 'CACHED_REPORT_SUMMARY'; overview: OverviewResult | null; report: RepositoryReport | null }
           | undefined;
-        if (res?.type === 'ANALYSIS_COMPLETE') {
-          setScore({ status: 'ready', report: res.report });
+        if (res?.type === 'CACHED_REPORT_SUMMARY' && res.overview && res.report) {
+          setScore({
+            status: 'ready',
+            report: res.report,
+            fetchedAt: res.overview.facts.fetchedAt,
+            stale: res.overview.stale,
+          });
           setAnalysis({ overview: res.overview, report: res.report });
+        } else if (res?.type === 'CACHED_REPORT_SUMMARY') {
+          setScore({ status: 'not-cached' });
         } else {
           setScore({ status: 'unavailable' });
         }
@@ -207,8 +214,18 @@ function App() {
             {score.status === 'loading' && (
               <p className="muted small" aria-busy="true">Loading latest score…</p>
             )}
+            {score.status === 'not-cached' && (
+              <p className="muted small" role="status">
+                No cached score yet — open analysis to score this repository.
+              </p>
+            )}
             {score.status === 'ready' && (
               <p className="score-summary" aria-label="Latest health score summary">
+                <span className="muted small">
+                  Cached score · fetched {new Date(score.fetchedAt).toLocaleString()}
+                  {score.stale ? ' (stale)' : ''} — opening the popup used no GitHub requests.
+                </span>
+                <br />
                 {score.report.provisional ? (
                   <>
                     Health score: <strong>not enough data</strong> · Coverage{' '}
@@ -245,7 +262,7 @@ function App() {
                   className="btn"
                   onClick={toggleSave}
                   disabled={!analysis}
-                  title={analysis ? 'Save this repository' : 'Save once the score has loaded'}
+                  title={analysis ? 'Save this repository' : 'Open analysis first to score and save'}
                 >
                   Save
                 </button>

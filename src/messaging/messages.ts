@@ -23,6 +23,13 @@ export type ExtensionMessage =
   | { type: 'REPOSITORY_CONTEXT'; owner: string; repo: string; url: string }
   | { type: 'OPEN_PANEL'; owner: string; repo: string }
   | { type: 'ANALYZE_REPOSITORY'; owner: string; repo: string; forceRefresh?: boolean }
+  // Batch 3 — popup score summary, cache-only (zero network).
+  | { type: 'GET_CACHED_REPORT_SUMMARY'; owner: string; repo: string }
+  | {
+      type: 'CACHED_REPORT_SUMMARY';
+      overview: OverviewResult | null;
+      report: RepositoryReport | null;
+    }
   | { type: 'ANALYSIS_PROGRESS'; repoId: RepoId; stage: string }
   | {
       type: 'ANALYSIS_COMPLETE';

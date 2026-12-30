@@ -41,7 +41,6 @@ import {
   GitHubPullsSchema,
   GitHubReleasesSchema,
   GitHubRepositorySchema,
-  GitHubTreeSchema,
   type GitHubCommit,
   type GitHubCommitActivity,
   type GitHubCommunityProfile,
@@ -52,7 +51,6 @@ import {
   type GitHubPull,
   type GitHubRelease,
   type GitHubRepository,
-  type GitHubTree,
 } from './schemas';
 
 export const GITHUB_REPO_SOURCE = 'GET /repos/{owner}/{repo}';
@@ -183,19 +181,22 @@ export function normalizeCiPresence(api: GitHubContents): boolean {
   return api.length > 0;
 }
 
-// --- 0.3.0 normalizers: commit activity, git tree, file content. ---
+// --- 0.3.0 normalizers: commit activity, root listing, file content. ---
 
 export function normalizeCommitActivity(api: GitHubCommitActivity): CommitActivitySample[] {
   return api.map((w) => ({ week: w.week, total: w.total, days: w.days }));
 }
 
-export function normalizeTree(api: GitHubTree): {
+/** Root contents listing -> root entry paths. `truncated` when
+ *  the listing hit the contents API's 1,000-entry cap: absence
+ *  of a manifest then proves nothing. */
+export function normalizeRootListing(api: GitHubContents): {
   entries: { path: string; type: string }[];
   truncated: boolean;
 } {
   return {
-    entries: api.tree.map((e) => ({ path: e.path, type: e.type })),
-    truncated: api.truncated,
+    entries: api.map((e) => ({ path: e.name, type: e.type })),
+    truncated: api.length >= 1000,
   };
 }
 
@@ -448,20 +449,23 @@ export class GitHubProvider implements RepoProvider {
     throw new ProviderError('UNKNOWN', 'Commit activity could not be collected.');
   }
 
-  async getRepoTree(
+  async getRootListing(
     ref: RepoRef,
-    branch: string,
     options: ProviderFetchOptions = {},
   ): Promise<
     ProviderFetchResult<{ entries: { path: string; type: string }[]; truncated: boolean }>
   > {
+    // One root listing finds the root manifests. The recursive
+    // git tree this replaced downloaded every path in the repo
+    // and could be silently truncated on large repos, making
+    // "no manifest found" false (Batch 3).
     const res = await this.client.request(
-      this.repoPath(ref, `/git/trees/${encodeURIComponent(branch)}?recursive=1`),
-      GitHubTreeSchema,
+      this.repoPath(ref, '/contents/'),
+      GitHubContentsSchema,
       options,
     );
     return {
-      data: normalizeTree(res.data),
+      data: normalizeRootListing(res.data),
       etag: res.etag,
       rateLimit: res.rateLimit,
       notModified: false,

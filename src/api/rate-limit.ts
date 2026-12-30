@@ -54,6 +54,25 @@ export function isRateLimitExhausted(info: RateLimitInfo | null): boolean {
 }
 
 /**
+ * The latest observed rate-limit state of two observations.
+ * Responses arrive in parallel and each reports the budget after
+ * its own request, so the observation with the smallest
+ * `remaining` is the most recent spend; showing an earlier,
+ * larger number would overstate the budget left (Batch 3).
+ * An observation with a known remaining always beats one without.
+ */
+export function mergeLatestRateLimit(
+  a: RateLimitInfo | null | undefined,
+  b: RateLimitInfo | null | undefined,
+): RateLimitInfo | null {
+  if (!a) return b ?? null;
+  if (!b) return a;
+  if (a.remaining === null) return b;
+  if (b.remaining === null) return a;
+  return b.remaining <= a.remaining ? b : a;
+}
+
+/**
  * Epoch ms until which no fresh request should be made after a
  * rate-limit failure. Primary limit exhausted (remaining = 0):
  * the later of the window reset and any Retry-After instant —

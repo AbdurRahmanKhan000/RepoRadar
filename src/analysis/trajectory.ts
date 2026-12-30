@@ -37,6 +37,10 @@ export interface ReleaseCadence {
 
 export interface TrajectoryResult {
   status: TrajectoryStatus;
+  /** True when the commit-activity fetch was deliberately
+   *  deferred to save GitHub request budget (Batch 3) — the
+   *  trend is unknown, never zero, and the UI says why. */
+  deferred?: boolean;
   /** 'unknown' when the stats endpoint was unavailable; the other
    *  classifications are only set when data was actually measured. */
   classification: TrajectoryClassification;

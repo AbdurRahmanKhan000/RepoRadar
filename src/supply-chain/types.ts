@@ -6,7 +6,7 @@
 // vulnerability is a risk signal from a public database, not a
 // verdict on the repository's own code.
 
-import type { ProviderErrorData } from '../domain/repository';
+import type { ProviderErrorData, RateLimitInfo } from '../domain/repository';
 
 /** Package ecosystems RepoRadar reads in 0.3.0. */
 export type Ecosystem = 'npm' | 'pypi' | 'go' | 'cargo' | 'rubygems';
@@ -84,6 +84,15 @@ export type RiskLabel = 'low' | 'moderate' | 'elevated' | 'high';
  *  which is information, not an error. */
 export interface SupplyChainData {
   status: SupplyChainStatus;
+  /** True when the check was deliberately deferred to save
+   *  GitHub request budget (Batch 3): status stays 'unknown',
+   *  the score stays null, and the UI says "refresh later"
+   *  instead of implying the check ran and failed. */
+  deferred?: boolean;
+  /** Latest GitHub rate-limit state observed during the check,
+   *  so the panel's budget line reflects the last spend, not
+   *  the first (Batch 3). Absent on older cached entries. */
+  rateLimit?: RateLimitInfo | null;
   manifests: ManifestInfo[];
   dependencies: DependencyInfo[];
   vulnerabilities: VulnerabilityInfo[];

@@ -26,21 +26,21 @@ export const MAX_DEPENDENCIES = 50;
 export const NPM_LOCKFILE_PATH = 'package-lock.json';
 
 /** Which of the known manifest paths are present at the repo root,
- *  in discovery order, capped at MAX_MANIFESTS. `treePaths` are the
- *  blob paths from the recursive git tree. */
-export function findManifests(treePaths: string[]): ManifestInfo[] {
+ *  in discovery order, capped at MAX_MANIFESTS. `rootPaths` are the
+ *  file names from the one root listing (Batch 3). */
+export function findManifests(rootPaths: string[]): ManifestInfo[] {
   const found: ManifestInfo[] = [];
   for (const def of MANIFEST_DEFS) {
     if (found.length >= MAX_MANIFESTS) break;
-    if (treePaths.includes(def.path)) {
+    if (rootPaths.includes(def.path)) {
       found.push({ path: def.path, ecosystem: def.ecosystem, depCount: 0 });
     }
   }
   return found;
 }
 
-export function hasNpmLockfile(treePaths: string[]): boolean {
-  return treePaths.includes(NPM_LOCKFILE_PATH);
+export function hasNpmLockfile(rootPaths: string[]): boolean {
+  return rootPaths.includes(NPM_LOCKFILE_PATH);
 }
 
 /** Extract the first concrete version from a version spec, e.g.

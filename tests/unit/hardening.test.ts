@@ -170,7 +170,7 @@ const fakeProvider = vi.hoisted(() => ({
   getCommunityProfile: vi.fn(),
   getCiPresence: vi.fn(),
   getCommitActivity: vi.fn(),
-  getRepoTree: vi.fn(),
+  getRootListing: vi.fn(),
   getFileContent: vi.fn(),
 }));
 
@@ -225,7 +225,7 @@ function setupArchived() {
   fakeProvider.getCiPresence.mockResolvedValue(fetchResult(activity.ciWorkflowsPresent));
   // 0.3.0 — no commit activity and no manifests by default.
   fakeProvider.getCommitActivity.mockResolvedValue(fetchResult(null));
-  fakeProvider.getRepoTree.mockResolvedValue(fetchResult({ entries: [], truncated: false }));
+  fakeProvider.getRootListing.mockResolvedValue(fetchResult({ entries: [], truncated: false }));
   fakeProvider.getFileContent.mockRejectedValue(new ProviderError('NOT_FOUND', 'no file'));
   return new RepositoryService(new InMemoryCache());
 }
@@ -235,6 +235,13 @@ describe('RepositoryService — private / rate-limited / archived', () => {
     resetMocks();
     const forbiddenLimit = { ...rateLimit, remaining: 50 };
     fakeProvider.getRepository.mockRejectedValue(
+      new ProviderError('FORBIDDEN', 'GitHub refused this request (403).', {
+        rateLimit: forbiddenLimit,
+        status: 403,
+      }),
+    );
+    // Repo + languages fetch in parallel (Batch 3).
+    fakeProvider.getLanguages.mockRejectedValue(
       new ProviderError('FORBIDDEN', 'GitHub refused this request (403).', {
         rateLimit: forbiddenLimit,
         status: 403,
@@ -263,6 +270,12 @@ describe('RepositoryService — private / rate-limited / archived', () => {
       source: 'test',
     };
     fakeProvider.getRepository.mockRejectedValue(
+      new ProviderError('RATE_LIMITED', 'GitHub API rate limit reached.', {
+        rateLimit: exhaustedLimit,
+        status: 429,
+      }),
+    );
+    fakeProvider.getLanguages.mockRejectedValue(
       new ProviderError('RATE_LIMITED', 'GitHub API rate limit reached.', {
         rateLimit: exhaustedLimit,
         status: 429,

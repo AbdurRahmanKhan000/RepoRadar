@@ -941,6 +941,11 @@ function App() {
                     .
                   </p>
                 </>
+              ) : trajectory.deferred ? (
+                <p className="muted small">
+                  Trajectory deferred to save GitHub budget — refresh later to measure the trend.
+                  The trend is unknown, not zero.
+                </p>
               ) : trajectory.status === 'insufficient' ? (
                 <p className="muted small">
                   Not enough weekly data to measure a trend yet — fewer than 12 weeks of commit
@@ -1005,7 +1010,13 @@ function App() {
                   No supported dependency manifest found in this repository.
                 </p>
               )}
-              {supplyChain.status === 'unknown' && (
+              {supplyChain.status === 'unknown' && supplyChain.deferred && (
+                <p className="muted">
+                  Supply-chain check deferred to save GitHub budget — refresh later to run it.
+                  Dependency risk is unknown, not zero.
+                </p>
+              )}
+              {supplyChain.status === 'unknown' && !supplyChain.deferred && (
                 <>
                   <p className="muted">
                     Supply-chain risk could not be checked
@@ -1072,7 +1083,7 @@ function App() {
                     </p>
                   )}
                   <p className="muted small">
-                    Sources: OSV vulnerability database + deps.dev + git tree · observed{' '}
+                    Sources: OSV vulnerability database + deps.dev + repository root listing · observed{' '}
                     {new Date(supplyChain.fetchedAt).toLocaleString()}
                   </p>
                 </>

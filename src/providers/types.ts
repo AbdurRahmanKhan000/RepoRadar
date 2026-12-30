@@ -129,12 +129,14 @@ export interface RepoProvider {
     options?: ProviderFetchOptions,
   ): Promise<ProviderFetchResult<CommitActivitySample[] | null>>;
 
-  /** Recursive git tree for the default branch (manifest
-   *  discovery). `truncated` is true when GitHub capped the
-   *  listing. */
-  getRepoTree(
+  /** One listing of the repository root (manifest discovery).
+   *  Only root manifests are read, so the recursive git tree —
+   *  the whole repository, potentially megabytes, silently
+   *  truncated on large repos — is never downloaded (Batch 3).
+   *  `truncated` is true when the listing hit the contents
+   *  API's entry cap, so absence claims stay honest. */
+  getRootListing(
     ref: RepoRef,
-    branch: string,
     options?: ProviderFetchOptions,
   ): Promise<ProviderFetchResult<{ entries: { path: string; type: string }[]; truncated: boolean }>>;
 
