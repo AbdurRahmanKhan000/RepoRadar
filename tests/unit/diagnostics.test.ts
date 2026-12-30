@@ -16,7 +16,24 @@ describe('diagnostics: raw failure detail is preserved', () => {
       message: 'Could not reach GitHub.',
       status: null,
       detail: 'TypeError: Failed to fetch',
+      rateLimit: null,
     });
+  });
+
+  it('toErrorData carries rate-limit reset state through the message boundary', () => {
+    const rateLimit = {
+      limit: 60,
+      remaining: 0,
+      resetAtMs: 1_794_577_200_000,
+      retryAfterMs: 30_000,
+      retryAtMs: 1_794_577_170_000,
+      source: 'x-ratelimit-* headers',
+    };
+    const error = new ProviderError('RATE_LIMITED', 'GitHub API rate limit reached.', {
+      status: 403,
+      rateLimit,
+    });
+    expect(toErrorData(error).rateLimit).toEqual(rateLimit);
   });
 
   it('the client maps a throwing fetch to NETWORK_ERROR with the raw detail', async () => {

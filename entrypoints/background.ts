@@ -81,17 +81,21 @@ export default defineBackground(() => {
         forceRefresh?: boolean;
       };
       void (async () => {
+        // Host is github.com in Build 2 (the only registered
+        // provider); the registry is the single place that knows.
+        const provider = getProviderForHost('github.com');
+        const ref: RepoRef = { platform: provider.platform, host: 'github.com', owner, repo };
         try {
-          // Host is github.com in Build 2 (the only registered
-          // provider); the registry is the single place that knows.
-          const provider = getProviderForHost('github.com');
-          const ref: RepoRef = { platform: provider.platform, host: 'github.com', owner, repo };
           const { overview, report, activity, trajectory, supplyChain, verdict } =
             await service.getReport(ref, {
               forceRefresh: Boolean(forceRefresh),
             });
           sendResponse({ type: 'ANALYSIS_COMPLETE', overview, report, activity, trajectory, supplyChain, verdict });
         } catch (error) {
+          // Whether a cached report exists decides the error
+          // card's honest primary action ("Show cached report"
+          // vs "Wait for reset"), so it travels with the error.
+          const hasCachedReport = await service.hasCachedReport(ref).catch(() => false);
           if (error instanceof ProviderError) {
             sendResponse({
               type: 'ANALYSIS_ERROR',
@@ -99,6 +103,9 @@ export default defineBackground(() => {
               code: error.code,
               message: error.message,
               detail: error.detail,
+              status: error.status,
+              rateLimit: error.rateLimit,
+              hasCachedReport,
             });
             return;
           }
@@ -108,6 +115,9 @@ export default defineBackground(() => {
             code: 'UNKNOWN',
             message: error instanceof Error ? error.message : 'Repository could not be loaded.',
             detail: error instanceof Error ? `${error.name}: ${error.message}` : null,
+            status: null,
+            rateLimit: null,
+            hasCachedReport,
           });
         }
       })();

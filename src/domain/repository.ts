@@ -79,6 +79,10 @@ export interface RateLimitInfo {
   resetAtMs: number | null;
   /** Retry-After in ms, when the API sent one. */
   retryAfterMs: number | null;
+  /** Epoch ms before which GitHub asked us not to retry
+   *  (response time + Retry-After), when Retry-After was sent.
+   *  Optional so older cached entries without it still parse. */
+  retryAtMs?: number | null;
   /** Raw source of the numbers, e.g. "x-ratelimit-* headers". */
   source: string;
 }
@@ -128,6 +132,10 @@ export interface ProviderErrorData {
   status: number | null;
   /** Raw underlying failure (see ProviderError.detail). */
   detail: string | null;
+  /** Rate-limit state at failure time (reset / Retry-After), so
+   *  the panel can show when the window resets instead of
+   *  throwing that information away at the message boundary. */
+  rateLimit: RateLimitInfo | null;
 }
 
 /** Convert a ProviderError to its message-safe form. Lives here
@@ -135,7 +143,13 @@ export interface ProviderErrorData {
  *  without importing the repository service — that would be a
  *  circular import. */
 export function toErrorData(error: ProviderError): ProviderErrorData {
-  return { code: error.code, message: error.message, status: error.status, detail: error.detail };
+  return {
+    code: error.code,
+    message: error.message,
+    status: error.status,
+    detail: error.detail,
+    rateLimit: error.rateLimit,
+  };
 }
 
 /** What the side panel renders for one repository (Build 2). */

@@ -4,9 +4,12 @@
 //      through the UI or the scoring engine).
 //   2. Rate-limit awareness: parse x-ratelimit-* + Retry-After on
 //      every response, surface them, never retry blindly.
-//   3. Bounded retries: 429 / 5xx / network only, max 3 attempts,
-//      exponential backoff with jitter, respecting Retry-After and
-//      the rate-limit reset time. 404/401/403 are never retried.
+//   3. Bounded retries: network failures, 5xx, and a 429 whose
+//      Retry-After is short — max 3 attempts, exponential backoff
+//      with jitter. An exhausted primary rate limit is NEVER
+//      retried before its reset (retrying spends nothing but time
+//      and delays the honest "resets at …" message), and other
+//      4xx (404/401/403/409/422…) are never retried.
 //   4. Request coalescing: concurrent identical GETs share one
 //      in-flight request, so the panel + popup cannot double-spend
 //      the 60/hour unauthenticated budget.
@@ -35,16 +38,48 @@ export interface GitHubResponse<T> {
 
 const MAX_ATTEMPTS = 3;
 const BASE_BACKOFF_MS = 1000;
+/** A 429 is retried in-client only when GitHub asks for a wait
+ *  this short or less; anything longer is surfaced to the user
+ *  with its reset time instead of silently blocking the panel. */
+export const SHORT_RETRY_AFTER_MS = 15_000;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function backoffMs(attempt: number, retryAfterMs: number | null): number {
-  if (retryAfterMs !== null) return Math.min(retryAfterMs, 60_000);
+  if (retryAfterMs !== null) return Math.min(retryAfterMs, SHORT_RETRY_AFTER_MS);
   // Exponential backoff with jitter: 1s, 2s, 4s ± 25%.
   const base = BASE_BACKOFF_MS * 2 ** attempt;
   return Math.round(base * (0.75 + Math.random() * 0.5));
+}
+
+/**
+ * Retry policy (pure, unit-tested as a matrix):
+ *  - NETWORK_ERROR: retry (transient).
+ *  - 5xx (UNKNOWN with a 5xx status): retry.
+ *  - 429 with a short Retry-After: retry after that wait.
+ *  - Everything else — exhausted primary rate limit, 403
+ *    secondary limit, 404/401/409/422 and other 4xx, invalid
+ *    responses: never retry. In particular an exhausted primary
+ *    limit (remaining = 0) cannot succeed before its reset, so
+ *    retrying it only delays the honest reset message.
+ */
+export function isRetryableError(error: ProviderError): boolean {
+  if (error.code === 'NETWORK_ERROR') return true;
+  if (error.code === 'UNKNOWN') {
+    return error.status !== null && error.status >= 500 && error.status < 600;
+  }
+  if (error.code === 'RATE_LIMITED') {
+    if (isRateLimitExhausted(error.rateLimit)) return false;
+    return (
+      error.status === 429 &&
+      error.rateLimit?.retryAfterMs !== null &&
+      error.rateLimit?.retryAfterMs !== undefined &&
+      error.rateLimit.retryAfterMs <= SHORT_RETRY_AFTER_MS
+    );
+  }
+  return false;
 }
 
 export class GitHubApiClient {
@@ -94,11 +129,7 @@ export class GitHubApiClient {
       } catch (error) {
         if (!(error instanceof ProviderError)) throw error;
         lastError = error;
-        const retryable =
-          error.code === 'RATE_LIMITED' ||
-          error.code === 'NETWORK_ERROR' ||
-          error.code === 'UNKNOWN';
-        if (!retryable || attempt === MAX_ATTEMPTS - 1) throw error;
+        if (!isRetryableError(error) || attempt === MAX_ATTEMPTS - 1) throw error;
         await sleep(backoffMs(attempt, error.rateLimit?.retryAfterMs ?? null));
       }
     }
@@ -160,13 +191,19 @@ export class GitHubApiClient {
       });
     }
     if (response.status === 403 || response.status === 429) {
-      const exhausted = isRateLimitExhausted(rateLimit) || response.status === 429;
-      if (exhausted) {
-        throw new ProviderError(
-          'RATE_LIMITED',
-          'GitHub API rate limit reached. RepoRadar will retry after the window resets — cached data is shown where available.',
-          { rateLimit, status: response.status },
-        );
+      // Rate-limited when the primary window is exhausted, when
+      // GitHub sent Retry-After (its secondary/abuse limit answers
+      // 403 with Retry-After while primary budget remains — that
+      // is a rate limit, not a plain refusal), or on any 429.
+      const rateLimited =
+        isRateLimitExhausted(rateLimit) ||
+        rateLimit.retryAfterMs !== null ||
+        response.status === 429;
+      if (rateLimited) {
+        throw new ProviderError('RATE_LIMITED', 'GitHub API rate limit reached.', {
+          rateLimit,
+          status: response.status,
+        });
       }
       throw new ProviderError(
         'FORBIDDEN',

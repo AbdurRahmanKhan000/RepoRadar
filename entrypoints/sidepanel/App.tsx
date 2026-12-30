@@ -10,10 +10,10 @@ import {
 import type { Verdict, VerdictReason } from '../../src/analysis/verdict';
 import type { ConnectionProbeResult } from '../../src/diagnostics/connection';
 import type { CategoryScore, RepositoryReport } from '../../src/domain/report';
-import type { OverviewResult, ProviderErrorData } from '../../src/domain/repository';
-import { resetInLabel } from '../../src/api/rate-limit';
+import type { OverviewResult, ProviderErrorData, RateLimitInfo } from '../../src/domain/repository';
+import { formatCountdown, rateLimitWaitUntilMs, resetInLabel } from '../../src/api/rate-limit';
 import { APP_VERSION } from '../../src/shared/constants';
-import { isRefreshDisabled, tryAgainForceRefresh } from '../../src/shared/rate-limit-ui';
+import { errorRetryAction, isRefreshDisabled } from '../../src/shared/rate-limit-ui';
 import { buildCompareRows, canAddToCompare, type CompareEntry } from '../../src/compare/compare';
 import { compareExportFilename, downloadFile, exportFilename } from '../../src/export/download';
 import { toReportJson } from '../../src/export/json';
@@ -54,7 +54,7 @@ type PanelState =
       supplyChain: SupplyChainData;
       verdict: Verdict;
     }
-  | { status: 'error'; repo: LastRepoRecord; error: ProviderErrorData; rateLimitReset: string | null };
+  | { status: 'error'; repo: LastRepoRecord; error: ProviderErrorData; hasCachedReport: boolean };
 
 type CompareViewState =
   | { status: 'loading' }
@@ -94,7 +94,9 @@ function errorGuidance(error: ProviderErrorData): string {
     case 'NOT_FOUND':
       return 'Check the owner and repository name — this repository does not exist on GitHub, or it is private.';
     case 'RATE_LIMITED':
-      return 'Unauthenticated GitHub requests are limited to 60 per hour. Wait for the window to reset, or refresh to use cached data.';
+      // The reset line under the title carries the specifics;
+      // repeating the limit here was the screenshot's triple copy.
+      return '';
     case 'NETWORK_ERROR':
       return 'RepoRadar could not reach api.github.com. Check your connection, then refresh.';
     case 'FORBIDDEN':
@@ -104,6 +106,18 @@ function errorGuidance(error: ProviderErrorData): string {
     default:
       return 'RepoRadar could not load this repository. Try refreshing.';
   }
+}
+
+function formatClockTime(ms: number): string {
+  return new Date(ms).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+}
+
+/** "Resets at 11:42 PM (in 12m 05s)" — or an honest unknown. */
+function rateLimitResetLine(rateLimit: RateLimitInfo | null, nowMs: number): string {
+  const waitUntil = rateLimitWaitUntilMs(rateLimit);
+  if (waitUntil === null) return 'GitHub did not report a reset time.';
+  if (waitUntil <= nowMs) return 'The rate-limit window has reset — you can try again.';
+  return `Resets at ${formatClockTime(waitUntil)} (in ${formatCountdown(waitUntil - nowMs)}).`;
 }
 
 function categoryStatusNote(category: CategoryScore): string {
@@ -137,6 +151,22 @@ function App() {
   }>({ status: 'idle', results: null });
   const [diagnosticsCopied, setDiagnosticsCopied] = useState(false);
 
+  // Rate-limit countdown: tick once a second while a known wait
+  // is active, so the reset line counts down live and Refresh /
+  // the retry button re-enable the moment the window resets.
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const rateLimitWaitUntil =
+    state.status === 'error'
+      ? rateLimitWaitUntilMs(state.error.rateLimit)
+      : state.status === 'ready'
+        ? rateLimitWaitUntilMs(state.overview.liveError?.rateLimit ?? state.overview.rateLimit)
+        : null;
+  useEffect(() => {
+    if (rateLimitWaitUntil === null || rateLimitWaitUntil <= Date.now()) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [rateLimitWaitUntil]);
+
   const analyze = useCallback((repo: LastRepoRecord, forceRefresh = false) => {
     setState({ status: 'loading', repo });
     setConnTest({ status: 'idle', results: null });
@@ -154,14 +184,22 @@ function App() {
               supplyChain: SupplyChainData;
               verdict: Verdict;
             }
-          | { type: 'ANALYSIS_ERROR'; code: ProviderErrorData['code']; message: string; detail?: string | null }
+          | {
+              type: 'ANALYSIS_ERROR';
+              code: ProviderErrorData['code'];
+              message: string;
+              detail?: string | null;
+              status?: number | null;
+              rateLimit?: RateLimitInfo | null;
+              hasCachedReport?: boolean;
+            }
           | undefined;
         if (!res) {
           setState({
             status: 'error',
             repo,
-            error: { code: 'UNKNOWN', message: 'No response from the background worker.', status: null, detail: null },
-            rateLimitReset: null,
+            error: { code: 'UNKNOWN', message: 'No response from the background worker.', status: null, detail: null, rateLimit: null },
+            hasCachedReport: false,
           });
           return;
         }
@@ -179,8 +217,14 @@ function App() {
           setState({
             status: 'error',
             repo,
-            error: { code: res.code, message: res.message, status: null, detail: res.detail ?? null },
-            rateLimitReset: null,
+            error: {
+              code: res.code,
+              message: res.message,
+              status: res.status ?? null,
+              detail: res.detail ?? null,
+              rateLimit: res.rateLimit ?? null,
+            },
+            hasCachedReport: res.hasCachedReport ?? false,
           });
         }
       })
@@ -188,8 +232,8 @@ function App() {
         setState({
           status: 'error',
           repo,
-          error: { code: 'UNKNOWN', message: 'Could not reach the background worker.', status: null, detail: null },
-          rateLimitReset: null,
+          error: { code: 'UNKNOWN', message: 'Could not reach the background worker.', status: null, detail: null, rateLimit: null },
+          hasCachedReport: false,
         });
       });
   }, []);
@@ -256,6 +300,7 @@ function App() {
       code: state.error.code,
       message: state.error.message,
       detail: state.error.detail,
+      rateLimit: state.error.rateLimit,
       time: new Date().toISOString(),
       extensionVersion: APP_VERSION,
     };
@@ -358,20 +403,20 @@ function App() {
     [report, openDrawer],
   );
 
-  // Refresh forces a live request, so it is disabled while the rate
-  // limit is exhausted (or the last load failed on it). "Try again"
-  // below is cache-first in that case instead.
+  // Refresh forces a live request, so it is disabled only while a
+  // known rate-limit wait is still ahead; the countdown tick
+  // re-enables it when the window resets.
   const refreshDisabled = isRefreshDisabled({
     loading: state.status === 'loading',
     rateLimit: overview?.rateLimit ?? null,
     lastErrorCode: state.status === 'error' ? state.error.code : null,
+    lastErrorRateLimit: state.status === 'error' ? state.error.rateLimit : null,
+    nowMs,
   });
   const refreshTitle = refreshDisabled
-    ? state.status === 'error' && state.error.code === 'RATE_LIMITED'
-      ? 'GitHub rate limit exhausted — use “Try again” for cached data, or wait for the reset'
-      : overview?.rateLimit && overview.rateLimit.resetAtMs !== null
-        ? `GitHub rate limit exhausted — resets in ${resetInLabel(overview.rateLimit)}`
-        : 'Refresh is unavailable right now'
+    ? rateLimitWaitUntil !== null && rateLimitWaitUntil > nowMs
+      ? `GitHub rate limit reached — resets at ${formatClockTime(rateLimitWaitUntil)} (in ${formatCountdown(rateLimitWaitUntil - nowMs)})`
+      : 'Refresh is unavailable right now'
     : 'Refresh from GitHub';
 
   // --- Build 5: save / compare / export handlers ---
@@ -655,26 +700,39 @@ function App() {
             {state.repo.owner}/{state.repo.repo}
           </h2>
           <p className="error-title">{state.error.message}</p>
-          <p className="muted">{errorGuidance(state.error)}</p>
+          {state.error.code === 'RATE_LIMITED' ? (
+            <p className="muted rate-limit-reset" role="status">
+              {rateLimitResetLine(state.error.rateLimit, nowMs)}
+              {state.hasCachedReport
+                ? ' A cached report is available below.'
+                : ' No cached report for this repository yet.'}
+            </p>
+          ) : (
+            errorGuidance(state.error) && <p className="muted">{errorGuidance(state.error)}</p>
+          )}
           {state.error.detail && (
             <p className="muted small">
               Technical detail: <code>{state.error.detail}</code>
             </p>
           )}
-          {state.error.code === 'RATE_LIMITED' && (
-            <p className="muted small" role="status">
-              “Try again” uses cached data if any is available — it will not make a fresh GitHub
-              request while the limit is exhausted.
-            </p>
-          )}
           <div className="actions">
-            <button
-              type="button"
-              className="primary"
-              onClick={() => analyze(state.repo, tryAgainForceRefresh(state.error.code))}
-            >
-              Try again
-            </button>
+            {(() => {
+              const action = errorRetryAction({
+                error: state.error,
+                hasCachedReport: state.hasCachedReport,
+                nowMs,
+              });
+              return (
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={action.disabled}
+                  onClick={() => analyze(state.repo, action.forceRefresh)}
+                >
+                  {action.label}
+                </button>
+              );
+            })()}
             <button type="button" className="btn" onClick={runConnectionTest} disabled={connTest.status === 'loading'}>
               {connTest.status === 'loading' ? 'Testing…' : 'Test connection'}
             </button>
@@ -715,6 +773,9 @@ function App() {
             <p className="banner" role="status">
               Showing cached data from {formatDate(facts.fetchedAt)} — the live request failed
               {overview.liveError ? `: ${overview.liveError.message}` : '.'}
+              {overview.liveError?.code === 'RATE_LIMITED'
+                ? ` ${rateLimitResetLine(overview.liveError.rateLimit, nowMs)}`
+                : ''}
             </p>
           )}
           {overview.fromCache && !overview.stale && (

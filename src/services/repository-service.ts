@@ -88,6 +88,14 @@ export class RepositoryService {
     this.cache = cache;
   }
 
+  /** Whether any cached copy of this repo exists (fresh or
+   *  stale). The error card uses it to offer "Show cached
+   *  report" only when that promise is actually true. */
+  async hasCachedReport(ref: RepoRef): Promise<boolean> {
+    const key = cacheKeyForRepo(ref.platform, ref.owner, ref.repo);
+    return (await this.cache.get(key)) !== null;
+  }
+
   async getOverview(ref: RepoRef, options: GetOverviewOptions = {}): Promise<OverviewResult> {
     const provider = getProviderForRef(ref);
     const repoKey = cacheKeyForRepo(ref.platform, ref.owner, ref.repo);
@@ -273,6 +281,7 @@ export class RepositoryService {
         message: 'Supply-chain risk could not be checked.',
         status: null,
         detail: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+        rateLimit: null,
       });
     }
     await this.cache.set(supplyKey, { value: data, fetchedAt: data.fetchedAt, etag: null });

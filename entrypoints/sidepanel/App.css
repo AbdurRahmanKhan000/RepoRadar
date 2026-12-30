@@ -474,6 +474,22 @@
 
 .error-card {
   border-color: var(--bad);
+  /* Compact: the card ends where its content ends — no repeated
+     copy, no stretched empty panel below it. */
+  padding: var(--space-3);
+}
+
+.error-card h2 {
+  font-size: var(--text-lg);
+  margin-bottom: var(--space-1);
+}
+
+.error-card .error-title {
+  margin: 0;
+}
+
+.error-card .rate-limit-reset {
+  margin: var(--space-1) 0 0;
 }
 
 .error-title {
@@ -493,6 +509,11 @@
 
 .primary:hover:not(:disabled) {
   background: var(--accent-hover);
+}
+
+.primary:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 /* Loading skeletons */

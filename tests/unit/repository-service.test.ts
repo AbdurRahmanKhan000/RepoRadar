@@ -153,4 +153,42 @@ describe('RepositoryService', () => {
     expect(result.liveError?.code).toBe('NETWORK_ERROR');
     expect(result.facts.stars).toBe(252573);
   });
+
+  it('hasCachedReport is true only when a cached copy exists (fresh or stale)', async () => {
+    const cache = new InMemoryCache();
+    const service = new RepositoryService(cache);
+    expect(await service.hasCachedReport(ref)).toBe(false);
+    const old = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    await cache.set('reporadar:cache:v1:github:react/react:repo', {
+      value: { ...facts, fetchedAt: old },
+      fetchedAt: old,
+      etag: null,
+    });
+    expect(await service.hasCachedReport(ref)).toBe(true);
+  });
+
+  it('stale fallback carries rate-limit reset state on the live error', async () => {
+    const cache = new InMemoryCache();
+    const service = new RepositoryService(cache);
+    const old = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    await cache.set('reporadar:cache:v1:github:react/react:repo', {
+      value: { ...facts, fetchedAt: old },
+      fetchedAt: old,
+      etag: null,
+    });
+    fakeProvider.getRepository.mockReset();
+    fakeProvider.getLanguages.mockReset();
+    const resetAtMs = Date.now() + 12 * 60_000;
+    fakeProvider.getRepository.mockRejectedValue(
+      new ProviderError('RATE_LIMITED', 'GitHub API rate limit reached.', {
+        status: 403,
+        rateLimit: { limit: 60, remaining: 0, resetAtMs, retryAfterMs: null, retryAtMs: null, source: 'test' },
+      }),
+    );
+    const result = await service.getOverview(ref);
+    expect(result.stale).toBe(true);
+    expect(result.liveError?.code).toBe('RATE_LIMITED');
+    expect(result.liveError?.rateLimit?.resetAtMs).toBe(resetAtMs);
+    expect(result.rateLimit?.resetAtMs).toBe(resetAtMs);
+  });
 });

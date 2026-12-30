@@ -1,32 +1,101 @@
-import { isRateLimitExhausted } from '../api/rate-limit';
-import type { ProviderErrorCode, RateLimitInfo } from '../domain/repository';
+import {
+  formatCountdown,
+  isRateLimitExhausted,
+  isRateLimitWaitActive,
+  rateLimitWaitUntilMs,
+} from '../api/rate-limit';
+import type {
+  ProviderErrorCode,
+  ProviderErrorData,
+  RateLimitInfo,
+} from '../domain/repository';
 
 /**
  * Whether the panel's Refresh button must be disabled.
  *
- * Refresh always forces a live request, so it is disabled while a load is
- * in progress, when the last known rate limit is exhausted, and when the
- * last load failed because the rate limit was hit. In the exhausted cases
- * the error card's "Try again" is the way back — it is cache-first (see
- * tryAgainForceRefresh), so it never spends a request that does not exist.
+ * Refresh always forces a live request, so it is disabled while a
+ * load is in progress and while a known rate-limit wait is still
+ * in the future. Once the reset passes it re-enables — the panel
+ * re-renders on a 1s countdown tick, so this is time-aware, not
+ * "disabled forever after one RATE_LIMITED". When GitHub reported
+ * no reset time at all, Refresh stays enabled: disabling it
+ * forever on unknown information would strand the user, and the
+ * button title says the reset time is unknown.
  */
 export function isRefreshDisabled(options: {
   loading: boolean;
   rateLimit: RateLimitInfo | null | undefined;
   lastErrorCode: ProviderErrorCode | null;
+  /** Rate-limit state carried by the last error, when it has one. */
+  lastErrorRateLimit?: RateLimitInfo | null;
+  nowMs?: number;
 }): boolean {
   if (options.loading) return true;
-  if (options.lastErrorCode === 'RATE_LIMITED') return true;
-  if (options.rateLimit && isRateLimitExhausted(options.rateLimit)) return true;
+  const nowMs = options.nowMs ?? Date.now();
+  if (isRateLimitWaitActive(options.rateLimit, nowMs)) return true;
+  if (options.lastErrorCode === 'RATE_LIMITED') {
+    return isRateLimitWaitActive(options.lastErrorRateLimit, nowMs);
+  }
+  // Exhausted budget with a reset already in the past (or no reset
+  // reported) must not disable Refresh forever.
+  if (options.rateLimit && isRateLimitExhausted(options.rateLimit)) {
+    return isRateLimitWaitActive(options.rateLimit, nowMs);
+  }
   return false;
 }
 
+export interface ErrorRetryAction {
+  /** Exact button label — true in the state it is shown in. */
+  label: string;
+  disabled: boolean;
+  /** Whether clicking forces a live request (vs cache-first). */
+  forceRefresh: boolean;
+  /** Epoch ms the wait ends, when a rate-limit wait is active. */
+  waitUntilMs: number | null;
+}
+
 /**
- * Whether the error card's "Try again" should force a live request.
- *
- * After a rate-limit failure it must NOT force one: the window is spent,
- * so the retry goes cache-first and shows cached data when it exists.
- * Every other error retries live, as before.
+ * The error card's primary action, honest in every state:
+ *  - Rate-limited with a cached report: "Show cached report"
+ *    (cache-first; spends no request).
+ *  - Rate-limited, no cache, reset still ahead: disabled
+ *    "Wait for reset · 12m 05s" — a click could only fail.
+ *  - Rate-limited, reset passed or unreported: "Try again".
+ *  - Any other error: "Try again", forcing a live request.
+ */
+export function errorRetryAction(options: {
+  error: ProviderErrorData;
+  hasCachedReport: boolean;
+  nowMs?: number;
+}): ErrorRetryAction {
+  const nowMs = options.nowMs ?? Date.now();
+  if (options.error.code !== 'RATE_LIMITED') {
+    return { label: 'Try again', disabled: false, forceRefresh: true, waitUntilMs: null };
+  }
+  if (options.hasCachedReport) {
+    return {
+      label: 'Show cached report',
+      disabled: false,
+      forceRefresh: false,
+      waitUntilMs: rateLimitWaitUntilMs(options.error.rateLimit),
+    };
+  }
+  const waitUntilMs = rateLimitWaitUntilMs(options.error.rateLimit);
+  if (waitUntilMs !== null && waitUntilMs > nowMs) {
+    return {
+      label: `Wait for reset · ${formatCountdown(waitUntilMs - nowMs)}`,
+      disabled: true,
+      forceRefresh: false,
+      waitUntilMs,
+    };
+  }
+  return { label: 'Try again', disabled: false, forceRefresh: false, waitUntilMs };
+}
+
+/**
+ * Whether the error card's retry should force a live request.
+ * Kept for callers that only know the code; the panel uses
+ * errorRetryAction, which also knows cache and reset state.
  */
 export function tryAgainForceRefresh(errorCode: ProviderErrorCode): boolean {
   return errorCode !== 'RATE_LIMITED';
