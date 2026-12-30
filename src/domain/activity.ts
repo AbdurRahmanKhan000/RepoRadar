@@ -135,38 +135,125 @@ export function emptyActivityData(fetchedAt: string): ActivityData {
   };
 }
 
-/** Normalize a cached ActivityData into the current shape. Cache
- *  entries written before 0.3.0 have no `commitActivity` key, and
- *  entries written by an older build may lack other fields — a
- *  missing field is `undefined`, not null, and downstream code
- *  that only guards null would crash on it (the 0.3.0 regression
- *  that broke the Build 4–6 browser checks: `weeks.map` on
- *  undefined). Every missing sample becomes null (unknown, never
- *  zero); missing truncation/error maps become the empty defaults.
- *  The service applies this to every cached activity it reads, so
- *  no consumer has to defend against old cache shapes. */
+/** Normalize a cached ActivityData into the current shape, and
+ *  shape-validate every sample. Cache entries written before
+ *  0.3.0 have no `commitActivity` key, and entries written by an
+ *  older or corrupted build may hold wrong-typed values — a
+ *  missing field is `undefined`, not null, and a string where an
+ *  array belongs would crash scoring or render nonsense.
+ *  Invalid records are dropped; a sample that is not an array of
+ *  valid records becomes null (unknown, never zero). The service
+ *  applies this to every cached activity it reads, so no
+ *  consumer has to defend against old cache shapes. */
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+function isFiniteNumber(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+function isStringOrNull(v: unknown): v is string | null {
+  return v === null || typeof v === 'string';
+}
+function validSample<T>(v: unknown, check: (item: unknown) => item is T): T[] | null {
+  if (!Array.isArray(v)) return null;
+  return v.filter(check);
+}
+
 export function normalizeActivityData(value: unknown): ActivityData {
-  const v = (value ?? {}) as Partial<ActivityData>;
-  const empty = emptyActivityData(
-    typeof v.fetchedAt === 'string' ? v.fetchedAt : new Date().toISOString(),
-  );
+  const v = isRecord(value) ? value : {};
+  const fetchedAt =
+    typeof v.fetchedAt === 'string' && Number.isFinite(new Date(v.fetchedAt).getTime())
+      ? v.fetchedAt
+      : new Date(0).toISOString();
+  const truncated = isRecord(v.truncated) ? v.truncated : {};
+  const community = isRecord(v.communityProfile) ? v.communityProfile : null;
+  const communityFlags = [
+    'readme', 'license', 'contributing', 'codeOfConduct',
+    'issueTemplate', 'pullRequestTemplate',
+  ] as const;
+  const errors: ActivityData['errors'] = {};
+  if (isRecord(v.errors)) {
+    for (const [endpoint, error] of Object.entries(v.errors)) {
+      if (
+        isRecord(error) &&
+        typeof error.code === 'string' &&
+        typeof error.message === 'string'
+      ) {
+        errors[endpoint as ActivityEndpoint] = error as unknown as ProviderErrorData;
+      }
+    }
+  }
   return {
-    contributors: v.contributors ?? null,
-    commits: v.commits ?? null,
-    releases: v.releases ?? null,
-    issues: v.issues ?? null,
-    pulls: v.pulls ?? null,
-    communityProfile: v.communityProfile ?? null,
-    ciWorkflowsPresent: v.ciWorkflowsPresent ?? null,
-    commitActivity: v.commitActivity ?? null,
+    contributors: validSample<ContributorSample>(
+      v.contributors,
+      (i): i is ContributorSample =>
+        isRecord(i) && typeof i.login === 'string' && isFiniteNumber(i.contributions),
+    ),
+    commits: validSample<CommitSample>(
+      v.commits,
+      (i): i is CommitSample =>
+        isRecord(i) &&
+        typeof i.sha === 'string' &&
+        isStringOrNull(i.authorLogin) &&
+        isStringOrNull(i.committedAt),
+    ),
+    releases: validSample<ReleaseSample>(
+      v.releases,
+      (i): i is ReleaseSample =>
+        isRecord(i) && typeof i.tagName === 'string' && isStringOrNull(i.publishedAt),
+    ),
+    issues: validSample<IssueSample>(
+      v.issues,
+      (i): i is IssueSample =>
+        isRecord(i) &&
+        isFiniteNumber(i.number) &&
+        (i.state === 'open' || i.state === 'closed') &&
+        typeof i.createdAt === 'string' &&
+        isStringOrNull(i.closedAt) &&
+        typeof i.isPullRequest === 'boolean',
+    ),
+    pulls: validSample<PullSample>(
+      v.pulls,
+      (i): i is PullSample =>
+        isRecord(i) &&
+        isFiniteNumber(i.number) &&
+        (i.state === 'open' || i.state === 'closed') &&
+        isStringOrNull(i.mergedAt) &&
+        isStringOrNull(i.closedAt),
+    ),
+    communityProfile:
+      community && communityFlags.every((f) => typeof community[f] === 'boolean')
+        ? {
+            readme: community.readme as boolean,
+            license: community.license as boolean,
+            contributing: community.contributing as boolean,
+            codeOfConduct: community.codeOfConduct as boolean,
+            issueTemplate: community.issueTemplate as boolean,
+            pullRequestTemplate: community.pullRequestTemplate as boolean,
+            healthPercentage: isFiniteNumber(community.healthPercentage)
+              ? community.healthPercentage
+              : null,
+          }
+        : null,
+    ciWorkflowsPresent:
+      typeof v.ciWorkflowsPresent === 'boolean' ? v.ciWorkflowsPresent : null,
+    commitActivity: validSample<CommitActivitySample>(
+      v.commitActivity,
+      (i): i is CommitActivitySample =>
+        isRecord(i) &&
+        isFiniteNumber(i.week) &&
+        isFiniteNumber(i.total) &&
+        Array.isArray(i.days) &&
+        i.days.every(isFiniteNumber),
+    ),
     truncated: {
-      contributors: v.truncated?.contributors ?? false,
-      commits: v.truncated?.commits ?? false,
-      releases: v.truncated?.releases ?? false,
-      issues: v.truncated?.issues ?? false,
-      pulls: v.truncated?.pulls ?? false,
+      contributors: truncated.contributors === true,
+      commits: truncated.commits === true,
+      releases: truncated.releases === true,
+      issues: truncated.issues === true,
+      pulls: truncated.pulls === true,
     },
-    errors: v.errors ?? {},
-    fetchedAt: empty.fetchedAt,
+    errors,
+    fetchedAt,
   };
 }

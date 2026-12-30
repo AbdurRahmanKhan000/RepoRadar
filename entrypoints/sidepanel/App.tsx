@@ -83,6 +83,27 @@ function formatDate(iso: string | null): string {
   return new Date(iso).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
 }
 
+/** Date + time + relative age, for cache banners: a date alone
+ *  ("fetched Dec 30, 2026") does not let the user judge how
+ *  stale the cached report is. */
+function formatDateTime(iso: string | null, nowMs: number): string {
+  if (!iso) return 'unknown';
+  const then = new Date(iso).getTime();
+  if (!Number.isFinite(then)) return 'unknown';
+  const when = new Date(then).toLocaleString(undefined, {
+    year: 'numeric', month: 'short', day: 'numeric',
+    hour: 'numeric', minute: '2-digit',
+  });
+  const ageMs = Math.max(0, nowMs - then);
+  const minutes = Math.floor(ageMs / 60_000);
+  const age =
+    minutes < 1 ? 'just now'
+    : minutes < 60 ? `${minutes}m ago`
+    : minutes < 24 * 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m ago`
+    : `${Math.floor(minutes / (24 * 60))}d ago`;
+  return `${when} (${age})`;
+}
+
 function formatCount(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
@@ -771,7 +792,7 @@ function App() {
         <>
           {overview.stale && (
             <p className="banner" role="status">
-              Showing cached data from {formatDate(facts.fetchedAt)} — the live request failed
+              Showing cached data from {formatDateTime(facts.fetchedAt, nowMs)} — the live request failed
               {overview.liveError ? `: ${overview.liveError.message}` : '.'}
               {overview.liveError?.code === 'RATE_LIMITED'
                 ? ` ${rateLimitResetLine(overview.liveError.rateLimit, nowMs)}`
@@ -780,7 +801,7 @@ function App() {
           )}
           {overview.fromCache && !overview.stale && (
             <p className="banner cached" role="status">
-              Cached · fetched {formatDate(facts.fetchedAt)}
+              Cached · fetched {formatDateTime(facts.fetchedAt, nowMs)}
             </p>
           )}
 

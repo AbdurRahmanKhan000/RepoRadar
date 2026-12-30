@@ -101,15 +101,14 @@ export class RepositoryService {
     const repoKey = cacheKeyForRepo(ref.platform, ref.owner, ref.repo);
     const langKey = cacheKeyForLanguages(ref.platform, ref.owner, ref.repo);
 
-    const cachedRepo = options.forceRefresh
-      ? null
-      : await this.cache.getWithTtl<RepositoryFacts>(repoKey, CORE_TTL_MS);
-    const cachedLang = options.forceRefresh
-      ? null
-      : await this.cache.getWithTtl<LanguageBreakdown>(langKey, LANGUAGES_TTL_MS);
+    // Always read the cache first, even on force-refresh: the
+    // cached copy is the fallback when the live request fails.
+    // Force-refresh only skips the "fresh enough" shortcut below.
+    const cachedRepo = await this.cache.getWithTtl<RepositoryFacts>(repoKey, CORE_TTL_MS);
+    const cachedLang = await this.cache.getWithTtl<LanguageBreakdown>(langKey, LANGUAGES_TTL_MS);
 
-    const repoFresh = cachedRepo !== null && !cachedRepo.stale;
-    const langFresh = cachedLang !== null && !cachedLang.stale;
+    const repoFresh = !options.forceRefresh && cachedRepo !== null && !cachedRepo.stale;
+    const langFresh = !options.forceRefresh && cachedLang !== null && !cachedLang.stale;
 
     if (repoFresh && langFresh) {
       return this.buildResult(ref, cachedRepo.entry.value, cachedLang.entry.value, {
@@ -125,7 +124,6 @@ export class RepositoryService {
     let facts: RepositoryFacts | null = repoFresh ? cachedRepo.entry.value : null;
     let rateLimit: RateLimitInfo | null = null;
     let repoError: ProviderError | null = null;
-    let usedStaleRepo = false;
     let usedStaleLang = false;
 
     if (!repoFresh) {
@@ -137,10 +135,17 @@ export class RepositoryService {
         await this.cache.set(repoKey, { value: facts, fetchedAt: res.fetchedAt, etag: res.etag });
       } catch (error) {
         if (error instanceof NotModifiedError && cachedRepo) {
-          // 304: the cached body is still current.
-          facts = cachedRepo.entry.value;
+          // 304: the cached body is still current, and the
+          // revalidation itself is fresh evidence — update
+          // fetchedAt/ETag so the next open does not revalidate
+          // again, and do not label the result stale.
+          facts = { ...cachedRepo.entry.value, fetchedAt: error.fetchedAt };
           rateLimit = error.rateLimit;
-          usedStaleRepo = cachedRepo.stale;
+          await this.cache.set(repoKey, {
+            value: facts,
+            fetchedAt: error.fetchedAt,
+            etag: error.etag ?? cachedRepo.entry.etag,
+          });
         } else if (error instanceof ProviderError) {
           repoError = error;
           rateLimit = error.rateLimit;
@@ -178,9 +183,14 @@ export class RepositoryService {
         await this.cache.set(langKey, { value: languages, fetchedAt: res.fetchedAt, etag: res.etag });
       } catch (error) {
         if (error instanceof NotModifiedError && cachedLang) {
-          languages = cachedLang.entry.value;
+          // 304: same freshness refresh as the repository entry.
+          languages = { ...cachedLang.entry.value, fetchedAt: error.fetchedAt };
           rateLimit = error.rateLimit ?? rateLimit;
-          usedStaleLang = cachedLang.stale;
+          await this.cache.set(langKey, {
+            value: languages,
+            fetchedAt: error.fetchedAt,
+            etag: error.etag ?? cachedLang.entry.etag,
+          });
         } else if (error instanceof ProviderError) {
           languagesError = toErrorData(error);
           // Keep any stale cached languages as a labelled fallback.
@@ -197,7 +207,7 @@ export class RepositoryService {
     options.onProgress?.('done');
     return this.buildResult(ref, facts, languages, {
       fromCache: repoFresh && langFresh,
-      stale: usedStaleRepo || usedStaleLang,
+      stale: usedStaleLang,
       languagesError,
       liveError: null,
       rateLimit,
@@ -262,9 +272,16 @@ export class RepositoryService {
     const provider = getProviderForRef(ref);
     const supplyKey = cacheKeyForSupplyChain(ref.platform, ref.owner, ref.repo);
 
-    if (!options.forceRefresh) {
-      const cached = await this.cache.getWithTtl<SupplyChainData>(supplyKey, SUPPLY_CHAIN_TTL_MS);
-      if (cached && !cached.stale) return cached.entry.value;
+    // Always read the cache first (force-refresh included): a
+    // previous good result is the fallback when the live check
+    // fails. A cached 'unknown' is a poisoned entry written by
+    // an older build — it is not data, so it neither satisfies
+    // freshness nor serves as a fallback.
+    const cached = await this.cache.getWithTtl<SupplyChainData>(supplyKey, SUPPLY_CHAIN_TTL_MS);
+    const cachedGood =
+      cached && cached.entry.value?.status !== 'unknown' ? cached : null;
+    if (!options.forceRefresh && cachedGood && !cachedGood.stale) {
+      return cachedGood.entry.value;
     }
 
     options.onProgress?.('supplyChain');
@@ -284,14 +301,26 @@ export class RepositoryService {
         rateLimit: null,
       });
     }
+    if (data.status === 'unknown') {
+      // Never cache a failure: it would pose as a fresh result
+      // for 45 minutes. Keep any previous good entry untouched
+      // and return it (its fetchedAt labels its age); with no
+      // previous entry, return the unknown uncached so the next
+      // open retries.
+      if (cachedGood) return cachedGood.entry.value;
+      if (cached) await this.cache.remove(supplyKey);
+      return data;
+    }
     await this.cache.set(supplyKey, { value: data, fetchedAt: data.fetchedAt, etag: null });
     return data;
   }
 
   /** Fetch the activity samples, from cache when fresh, else live.
    *  Every endpoint is attempted independently and in parallel;
-   *  failures are recorded per endpoint in `errors` and the sample
-   *  stays null. The combined result is cached for ACTIVITY_TTL_MS.
+   *  failures are recorded per endpoint in `errors` and fall back
+   *  to the cached sample when one exists. Only a complete
+   *  success is cached (ACTIVITY_TTL_MS) — a partial/failed
+   *  result never overwrites the previous entry (Batch 2).
    *  ETags are not used for activity: the combined entry is one
    *  cache value, and per-endpoint conditional requests would need
    *  per-endpoint cache entries (a Build 5 storage refinement). */
@@ -299,12 +328,19 @@ export class RepositoryService {
     const provider = getProviderForRef(ref);
     const activityKey = cacheKeyForActivity(ref.platform, ref.owner, ref.repo);
 
-    if (!options.forceRefresh) {
-      const cached = await this.cache.getWithTtl<ActivityData>(activityKey, ACTIVITY_TTL_MS);
-      // Normalize: entries cached before 0.3.0 lack commitActivity
-      // (and possibly other fields) — undefined, not null — and
-      // would crash downstream code that only guards null.
-      if (cached && !cached.stale) return normalizeActivityData(cached.entry.value);
+    // Always read the cache first (force-refresh included) and
+    // shape-validate it: the cached samples are the per-endpoint
+    // fallback when the live fetch fails. An entry whose every
+    // sample is null is a poisoned failure record from an older
+    // build, not data — drop it rather than serve it as fresh.
+    const cached = await this.cache.getWithTtl<ActivityData>(activityKey, ACTIVITY_TTL_MS);
+    let cachedActivity = cached ? normalizeActivityData(cached.entry.value) : null;
+    if (cachedActivity && activitySampleCount(cachedActivity) === 0) {
+      await this.cache.remove(activityKey);
+      cachedActivity = null;
+    }
+    if (!options.forceRefresh && cached && cachedActivity && !cached.stale) {
+      return cachedActivity;
     }
 
     options.onProgress?.('activity');
@@ -325,29 +361,51 @@ export class RepositoryService {
     ]);
 
     const fetchedAt = new Date().toISOString();
+    const errors = Object.fromEntries(
+      results.filter((r) => r.error).map((r) => [r.endpoint, r.error as ProviderErrorData]),
+    ) as ActivityData['errors'];
+    const failed = results.some((r) => r.error !== null);
+
+    // Per-endpoint fallback: a failed endpoint keeps its cached
+    // sample (labelled by the cached fetchedAt below) instead of
+    // going null; a successful endpoint always replaces it.
+    const pick = <T,>(result: { data: T | null; error: ProviderErrorData | null }, cachedValue: T | null): T | null =>
+      result.error !== null && cachedValue !== null ? cachedValue : result.data;
+    const usedCachedSample =
+      cachedActivity !== null &&
+      results.some((r, i) => r.error !== null && activitySamples(cachedActivity as ActivityData)[i] !== null);
+
     const activity: ActivityData = {
-      contributors: results[0].data as ActivityData['contributors'],
-      commits: results[1].data as ActivityData['commits'],
-      releases: results[2].data as ActivityData['releases'],
-      issues: results[3].data as ActivityData['issues'],
-      pulls: results[4].data as ActivityData['pulls'],
-      communityProfile: results[5].data as ActivityData['communityProfile'],
-      ciWorkflowsPresent: results[6].data as ActivityData['ciWorkflowsPresent'],
-      commitActivity: results[7].data as ActivityData['commitActivity'],
+      contributors: pick(results[0], cachedActivity?.contributors ?? null) as ActivityData['contributors'],
+      commits: pick(results[1], cachedActivity?.commits ?? null) as ActivityData['commits'],
+      releases: pick(results[2], cachedActivity?.releases ?? null) as ActivityData['releases'],
+      issues: pick(results[3], cachedActivity?.issues ?? null) as ActivityData['issues'],
+      pulls: pick(results[4], cachedActivity?.pulls ?? null) as ActivityData['pulls'],
+      communityProfile: pick(results[5], cachedActivity?.communityProfile ?? null) as ActivityData['communityProfile'],
+      ciWorkflowsPresent: pick(results[6], cachedActivity?.ciWorkflowsPresent ?? null) as ActivityData['ciWorkflowsPresent'],
+      commitActivity: pick(results[7], cachedActivity?.commitActivity ?? null) as ActivityData['commitActivity'],
       truncated: {
-        contributors: results[0].truncated,
-        commits: results[1].truncated,
-        releases: results[2].truncated,
-        issues: results[3].truncated,
-        pulls: results[4].truncated,
+        contributors: results[0].error ? (cachedActivity?.truncated.contributors ?? false) : results[0].truncated,
+        commits: results[1].error ? (cachedActivity?.truncated.commits ?? false) : results[1].truncated,
+        releases: results[2].error ? (cachedActivity?.truncated.releases ?? false) : results[2].truncated,
+        issues: results[3].error ? (cachedActivity?.truncated.issues ?? false) : results[3].truncated,
+        pulls: results[4].error ? (cachedActivity?.truncated.pulls ?? false) : results[4].truncated,
       },
-      errors: Object.fromEntries(
-        results.filter((r) => r.error).map((r) => [r.endpoint, r.error as ProviderErrorData]),
-      ) as ActivityData['errors'],
-      fetchedAt,
+      errors,
+      // When any sample came from the cache, the honest fetch
+      // time is the cached one — never present stale samples as
+      // fetched now.
+      fetchedAt: usedCachedSample && cachedActivity ? cachedActivity.fetchedAt : fetchedAt,
     };
 
-    await this.cache.set(activityKey, { value: activity, fetchedAt, etag: null });
+    // Cache only a complete success. A partial or failed result
+    // is returned (merged with cached samples above) but never
+    // written over the previous entry: caching it would pose as
+    // fresh for 45 minutes and stop the missing endpoints from
+    // being retried on the next open.
+    if (!failed) {
+      await this.cache.set(activityKey, { value: activity, fetchedAt, etag: null });
+    }
     return activity;
   }
 
@@ -451,4 +509,22 @@ export function verdictInput(
       .filter((c) => c.status === 'unknown')
       .map((c) => c.label),
   };
+}
+
+/** The eight activity samples in endpoint order. */
+function activitySamples(activity: ActivityData): unknown[] {
+  return [
+    activity.contributors,
+    activity.commits,
+    activity.releases,
+    activity.issues,
+    activity.pulls,
+    activity.communityProfile,
+    activity.ciWorkflowsPresent,
+    activity.commitActivity,
+  ];
+}
+
+function activitySampleCount(activity: ActivityData): number {
+  return activitySamples(activity).filter((sample) => sample !== null).length;
 }

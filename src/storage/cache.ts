@@ -42,33 +42,71 @@ export const ACTIVITY_TTL_MS = 45 * 60 * 1000;
  *  rides inside the activity cache entry. */
 export const SUPPLY_CHAIN_TTL_MS = 45 * 60 * 1000;
 
+// GitHub owner/repo names are case-insensitive, so cache keys are
+// lowercased: AbdurRahmanKhan000/arkDrop and
+// abdurrahmankhan000/arkdrop are the same repository and must
+// share one entry, not spend two analyses. Entries written
+// before this change under mixed-case keys are migrated on first
+// read (see the get() implementations below).
+function cacheKey(kind: string, platform: string, owner: string, repo: string): string {
+  return `reporadar:cache:v1:${platform.toLowerCase()}:${owner.toLowerCase()}/${repo.toLowerCase()}:${kind}`;
+}
+
 export function cacheKeyForRepo(platform: string, owner: string, repo: string): string {
-  return `reporadar:cache:v1:${platform}:${owner}/${repo}:repo`;
+  return cacheKey('repo', platform, owner, repo);
 }
 
 export function cacheKeyForLanguages(platform: string, owner: string, repo: string): string {
-  return `reporadar:cache:v1:${platform}:${owner}/${repo}:languages`;
+  return cacheKey('languages', platform, owner, repo);
 }
 
 export function cacheKeyForActivity(platform: string, owner: string, repo: string): string {
-  return `reporadar:cache:v1:${platform}:${owner}/${repo}:activity`;
+  return cacheKey('activity', platform, owner, repo);
 }
 
 export function cacheKeyForSupplyChain(platform: string, owner: string, repo: string): string {
-  return `reporadar:cache:v1:${platform}:${owner}/${repo}:supplychain`;
+  return cacheKey('supplychain', platform, owner, repo);
 }
 
 function isStale(fetchedAt: string, ttlMs: number, nowMs = Date.now()): boolean {
-  const age = nowMs - new Date(fetchedAt).getTime();
-  return age > ttlMs;
+  const fetchedMs = new Date(fetchedAt).getTime();
+  // An unparseable or future timestamp can never prove freshness:
+  // NaN age previously compared false against every TTL, so a
+  // corrupt entry looked fresh forever.
+  if (!Number.isFinite(fetchedMs) || fetchedMs > nowMs) return true;
+  return nowMs - fetchedMs > ttlMs;
+}
+
+/** Shape-check a raw stored entry. Anything else (older shape,
+ *  corruption, a bare value) is treated as no cache at all. */
+function asCacheEntry<T>(raw: unknown): CacheEntry<T> | null {
+  if (raw === null || typeof raw !== 'object') return null;
+  const entry = raw as Partial<CacheEntry<T>>;
+  if (!('value' in entry) || typeof entry.fetchedAt !== 'string') return null;
+  return {
+    value: entry.value as T,
+    fetchedAt: entry.fetchedAt,
+    etag: typeof entry.etag === 'string' ? entry.etag : null,
+  };
 }
 
 export class ChromeStorageCache implements CacheStore {
   async get<T>(key: string): Promise<CachedValue<T> | null> {
     const result = await browser.storage.local.get(key);
-    const entry = result[key] as CacheEntry<T> | undefined;
-    if (!entry || typeof entry.fetchedAt !== 'string') return null;
-    return { entry, stale: false };
+    const entry = asCacheEntry<T>(result[key]);
+    if (entry) return { entry, stale: false };
+    // Migrate a pre-lowercase entry for the same repository, if
+    // one exists, instead of orphaning the user's cached report.
+    const all = await browser.storage.local.get(null);
+    const legacyKey = Object.keys(all).find(
+      (k) => k !== key && k.toLowerCase() === key.toLowerCase(),
+    );
+    if (!legacyKey) return null;
+    const legacy = asCacheEntry<T>(all[legacyKey]);
+    await browser.storage.local.remove(legacyKey);
+    if (!legacy) return null;
+    await browser.storage.local.set({ [key]: legacy });
+    return { entry: legacy, stale: false };
   }
 
   /** Get with a TTL check — the caller decides fresh vs stale. */
@@ -98,9 +136,19 @@ export class InMemoryCache implements CacheStore {
   private readonly store = new Map<string, CacheEntry<unknown>>();
 
   async get<T>(key: string): Promise<CachedValue<T> | null> {
-    const entry = this.store.get(key) as CacheEntry<T> | undefined;
-    if (!entry) return null;
-    return { entry, stale: false };
+    const entry = asCacheEntry<T>(this.store.get(key));
+    if (entry) return { entry, stale: false };
+    // Same mixed-case migration as the Chrome store.
+    for (const [legacyKey, raw] of this.store) {
+      if (legacyKey !== key && legacyKey.toLowerCase() === key.toLowerCase()) {
+        this.store.delete(legacyKey);
+        const legacy = asCacheEntry<T>(raw);
+        if (!legacy) return null;
+        this.store.set(key, legacy as CacheEntry<unknown>);
+        return { entry: legacy, stale: false };
+      }
+    }
+    return null;
   }
 
   async getWithTtl<T>(key: string, ttlMs: number, nowMs = Date.now()): Promise<CachedValue<T> | null> {
