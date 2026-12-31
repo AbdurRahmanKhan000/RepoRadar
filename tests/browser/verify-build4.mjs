@@ -142,7 +142,7 @@ check('Escape closes the drawer and focus returns to the category row', drawerGo
 check('activity chart renders as SVG', await waitForSelector(panel, '.activity-chart svg'));
 check('language donut renders as SVG', await waitForSelector(panel, '.language-donut svg'));
 text = await panel.evaluate(() => document.body.innerText);
-check('donut legend lists languages with percentages', text.includes('JavaScript — 50%') && text.includes('Rust — 26.9%'));
+check('donut legend lists languages with percentages', text.includes('JavaScript — 50%') && text.includes('Rust — 26.8%'));
 
 // Theme toggle: flip the theme, then reload — it must persist.
 const themeBefore = await panel.evaluate(() => document.documentElement.getAttribute('data-theme'));

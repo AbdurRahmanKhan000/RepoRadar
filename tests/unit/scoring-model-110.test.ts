@@ -169,7 +169,10 @@ describe('model 1.1.0 — sample-cap bias stated exactly (finding 19)', () => {
     const report = buildReport(facts, activity, { nowMs: FIXED_NOW, evidence: [] });
     const byKey = new Map(report.evidence.map((e) => [e.key, e]));
     expect(byKey.get('signal:issueClosureRatio')?.limitation).toBeUndefined();
-    expect(byKey.get('signal:concentration')?.limitation).toBeUndefined();
+    // Batch 8: anonymous/bot limitation is always stated; the
+    // sample-cap bias note must be absent when complete.
+    expect(byKey.get('signal:concentration')?.limitation).toContain('excludes anonymous');
+    expect(byKey.get('signal:concentration')?.limitation).not.toContain('top-100');
   });
 });
 

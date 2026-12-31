@@ -104,7 +104,7 @@ function App() {
   }, [lastRepo]);
 
   const repoId = lastRepo ? `github:${lastRepo.owner}/${lastRepo.repo}` : null;
-  const isSaved = repoId !== null && savedRepos.some((e) => e.repoId === repoId);
+  const isSaved = repoId !== null && savedRepos.some((e) => e.repoId === repoId.toLowerCase());
 
   /** Save the detected repo (needs the loaded score summary) or
    *  remove it when it is already saved. Updates the row

@@ -41,6 +41,18 @@ export interface GitHubResponse<T> {
   rateLimit: RateLimitInfo;
   notModified: boolean;
   fetchedAt: string;
+  /** Pagination truth from the Link header (Batch 8): true when
+   *  rel="next" is present, false when a Link header exists
+   *  without it, null when GitHub sent no Link header at all
+   *  (caller falls back to the full-page heuristic). A full page
+   *  with no next page is complete, not truncated. */
+  hasNextPage: boolean | null;
+}
+
+/** Parse a GitHub Link header for rel="next". */
+export function linkHasNextPage(header: string | null): boolean | null {
+  if (header === null || header.trim() === '') return null;
+  return /(?:^|,\s*)<[^>]*>\s*;\s*rel="next"/.test(header);
 }
 
 const MAX_ATTEMPTS = 3;
@@ -197,6 +209,13 @@ export class GitHubApiClient {
     const fetchedAt = new Date().toISOString();
     const etag = response.headers.get('etag');
 
+    if (response.status === 204) {
+      // No content: e.g. contributors/stats for an empty
+      // repository. A dedicated signal so the provider can map
+      // it to an honest empty sample instead of INVALID_RESPONSE.
+      throw new EmptyResponseError(rateLimit, etag, fetchedAt);
+    }
+
     if (response.status === 304) {
       // Caller handles a 304 by using its cached body; signal it with
       // a dedicated error the service catches — the client itself has
@@ -263,7 +282,14 @@ export class GitHubApiClient {
       );
     }
 
-    return { data: parsed.data, etag, rateLimit, notModified: false, fetchedAt };
+    return {
+      data: parsed.data,
+      etag,
+      rateLimit,
+      notModified: false,
+      fetchedAt,
+      hasNextPage: linkHasNextPage(response.headers.get('link')),
+    };
   }
 }
 
@@ -276,6 +302,22 @@ export class NotModifiedError extends Error {
   constructor(rateLimit: RateLimitInfo, etag: string | null, fetchedAt: string) {
     super('Not modified');
     this.name = 'NotModifiedError';
+    this.rateLimit = rateLimit;
+    this.etag = etag;
+    this.fetchedAt = fetchedAt;
+  }
+}
+
+/** Thrown when the API answers 204 No Content (empty repo
+ *  endpoints). The provider maps it per endpoint. */
+export class EmptyResponseError extends Error {
+  readonly rateLimit: RateLimitInfo;
+  readonly etag: string | null;
+  readonly fetchedAt: string;
+
+  constructor(rateLimit: RateLimitInfo, etag: string | null, fetchedAt: string) {
+    super('No content');
+    this.name = 'EmptyResponseError';
     this.rateLimit = rateLimit;
     this.etag = etag;
     this.fetchedAt = fetchedAt;

@@ -15,12 +15,30 @@ import type { ProviderErrorData } from './repository';
 export interface ContributorSample {
   login: string;
   contributions: number;
+  /** GitHub account type ("User", "Bot", "Organization", …) when
+   *  reported. The contributors endpoint is called without
+   *  `anon`, so anonymous contributors are NOT included — the
+   *  sample notes say so instead of implying a full census. */
+  type?: string | null;
+  /** True for bot accounts (type "Bot" or a "[bot]" login).
+   *  Bots stay in the sample — they are real contribution
+   *  volume — but their presence is labelled, because a bot can
+   *  dominate the concentration signal. */
+  isBot?: boolean;
 }
 
 export interface CommitSample {
   sha: string;
-  /** GitHub login of the author, when the commit is linked to one. */
+  /** GitHub login of the commit AUTHOR, when linked to one.
+   *  Never the committer: author and committer are different
+   *  people in rebased/cherry-picked/web-merged history, and
+   *  conflating them invents contributors (Batch 8). */
   authorLogin: string | null;
+  /** GitHub login of the committer, kept separate for evidence. */
+  committerLogin?: string | null;
+  /** Author date (when the change was written). */
+  authoredAt?: string | null;
+  /** Committer date (when this commit object was created). */
   committedAt: string | null;
 }
 
@@ -59,17 +77,18 @@ export interface CommitActivitySample {
   days: number[];
 }
 
-/** What the community profile endpoint reports as present/absent.
- *  Each flag is a file the repository does or does not have — a
- *  missing file is evidence of absence (score 0 for that signal),
- *  not missing data. */
+/** What the community profile endpoint reports per file. Each
+ *  flag validates independently (Batch 8): true = present,
+ *  false = absent (evidence of absence, score 0), null = that
+ *  one entry was malformed/unreadable (unknown for that signal
+ *  only — one bad entry must not null the other five). */
 export interface CommunityProfileSample {
-  readme: boolean;
-  license: boolean;
-  contributing: boolean;
-  codeOfConduct: boolean;
-  issueTemplate: boolean;
-  pullRequestTemplate: boolean;
+  readme: boolean | null;
+  license: boolean | null;
+  contributing: boolean | null;
+  codeOfConduct: boolean | null;
+  issueTemplate: boolean | null;
+  pullRequestTemplate: boolean | null;
   healthPercentage: number | null;
 }
 
@@ -154,6 +173,12 @@ function isFiniteNumber(v: unknown): v is number {
 function isStringOrNull(v: unknown): v is string | null {
   return v === null || typeof v === 'string';
 }
+function isCount(v: unknown): v is number {
+  return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+}
+function isDateOrNull(v: unknown): v is string | null {
+  return v === null || (typeof v === 'string' && Number.isFinite(Date.parse(v)));
+}
 function validSample<T>(v: unknown, check: (item: unknown) => item is T): T[] | null {
   if (!Array.isArray(v)) return null;
   return v.filter(check);
@@ -167,10 +192,6 @@ export function normalizeActivityData(value: unknown): ActivityData {
       : new Date(0).toISOString();
   const truncated = isRecord(v.truncated) ? v.truncated : {};
   const community = isRecord(v.communityProfile) ? v.communityProfile : null;
-  const communityFlags = [
-    'readme', 'license', 'contributing', 'codeOfConduct',
-    'issueTemplate', 'pullRequestTemplate',
-  ] as const;
   const errors: ActivityData['errors'] = {};
   if (isRecord(v.errors)) {
     for (const [endpoint, error] of Object.entries(v.errors)) {
@@ -187,64 +208,88 @@ export function normalizeActivityData(value: unknown): ActivityData {
     contributors: validSample<ContributorSample>(
       v.contributors,
       (i): i is ContributorSample =>
-        isRecord(i) && typeof i.login === 'string' && isFiniteNumber(i.contributions),
+        isRecord(i) &&
+        typeof i.login === 'string' &&
+        i.login.length > 0 &&
+        isCount(i.contributions) &&
+        (i.type === undefined || isStringOrNull(i.type)) &&
+        (i.isBot === undefined || typeof i.isBot === 'boolean'),
     ),
     commits: validSample<CommitSample>(
       v.commits,
       (i): i is CommitSample =>
         isRecord(i) &&
         typeof i.sha === 'string' &&
+        i.sha.length > 0 &&
         isStringOrNull(i.authorLogin) &&
-        isStringOrNull(i.committedAt),
+        (i.committerLogin === undefined || isStringOrNull(i.committerLogin)) &&
+        (i.authoredAt === undefined || isDateOrNull(i.authoredAt)) &&
+        isDateOrNull(i.committedAt),
     ),
     releases: validSample<ReleaseSample>(
       v.releases,
       (i): i is ReleaseSample =>
-        isRecord(i) && typeof i.tagName === 'string' && isStringOrNull(i.publishedAt),
+        isRecord(i) &&
+        typeof i.tagName === 'string' &&
+        i.tagName.length > 0 &&
+        isDateOrNull(i.publishedAt),
     ),
     issues: validSample<IssueSample>(
       v.issues,
       (i): i is IssueSample =>
         isRecord(i) &&
-        isFiniteNumber(i.number) &&
+        isCount(i.number) &&
+        i.number > 0 &&
         (i.state === 'open' || i.state === 'closed') &&
-        typeof i.createdAt === 'string' &&
-        isStringOrNull(i.closedAt) &&
+        isDateOrNull(i.createdAt) &&
+        i.createdAt !== null &&
+        isDateOrNull(i.closedAt) &&
         typeof i.isPullRequest === 'boolean',
     ),
     pulls: validSample<PullSample>(
       v.pulls,
       (i): i is PullSample =>
         isRecord(i) &&
-        isFiniteNumber(i.number) &&
+        isCount(i.number) &&
+        i.number > 0 &&
         (i.state === 'open' || i.state === 'closed') &&
-        isStringOrNull(i.mergedAt) &&
-        isStringOrNull(i.closedAt),
+        isDateOrNull(i.mergedAt) &&
+        isDateOrNull(i.closedAt),
     ),
-    communityProfile:
-      community && communityFlags.every((f) => typeof community[f] === 'boolean')
-        ? {
-            readme: community.readme as boolean,
-            license: community.license as boolean,
-            contributing: community.contributing as boolean,
-            codeOfConduct: community.codeOfConduct as boolean,
-            issueTemplate: community.issueTemplate as boolean,
-            pullRequestTemplate: community.pullRequestTemplate as boolean,
-            healthPercentage: isFiniteNumber(community.healthPercentage)
+    // Per-file validation: one malformed flag becomes unknown
+    // for that signal only, never all-or-nothing.
+    communityProfile: community
+      ? {
+          readme: typeof community.readme === 'boolean' ? community.readme : null,
+          license: typeof community.license === 'boolean' ? community.license : null,
+          contributing:
+            typeof community.contributing === 'boolean' ? community.contributing : null,
+          codeOfConduct:
+            typeof community.codeOfConduct === 'boolean' ? community.codeOfConduct : null,
+          issueTemplate:
+            typeof community.issueTemplate === 'boolean' ? community.issueTemplate : null,
+          pullRequestTemplate:
+            typeof community.pullRequestTemplate === 'boolean'
+              ? community.pullRequestTemplate
+              : null,
+          healthPercentage:
+            isFiniteNumber(community.healthPercentage) &&
+            community.healthPercentage >= 0 &&
+            community.healthPercentage <= 100
               ? community.healthPercentage
               : null,
-          }
-        : null,
+        }
+      : null,
     ciWorkflowsPresent:
       typeof v.ciWorkflowsPresent === 'boolean' ? v.ciWorkflowsPresent : null,
     commitActivity: validSample<CommitActivitySample>(
       v.commitActivity,
       (i): i is CommitActivitySample =>
         isRecord(i) &&
-        isFiniteNumber(i.week) &&
-        isFiniteNumber(i.total) &&
+        isCount(i.week) &&
+        isCount(i.total) &&
         Array.isArray(i.days) &&
-        i.days.every(isFiniteNumber),
+        i.days.every(isCount),
     ),
     truncated: {
       contributors: truncated.contributors === true,

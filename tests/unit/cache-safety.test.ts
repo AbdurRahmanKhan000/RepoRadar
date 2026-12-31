@@ -139,7 +139,9 @@ describe('normalizeActivityData shape validation (finding 40)', () => {
     expect(normalized.commits).toBeNull();
     expect(normalized.releases).toEqual([{ tagName: 'v1', publishedAt: null }]);
     expect(normalized.issues).toEqual([]);
-    expect(normalized.communityProfile).toBeNull();
+    // Batch 8: per-file validation — malformed flag is unknown
+    // for that signal only, not all-or-nothing null.
+    expect(normalized.communityProfile?.readme).toBeNull();
     expect(normalized.ciWorkflowsPresent).toBeNull();
     expect(normalized.commitActivity).toEqual([{ week: 2, total: 3, days: [1] }]);
     expect(normalized.truncated.contributors).toBe(false);

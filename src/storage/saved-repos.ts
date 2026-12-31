@@ -66,7 +66,19 @@ export class SavedReposStore {
     const result = await this.store.get(SAVED_REPOS_STORAGE_KEY);
     const raw = result[SAVED_REPOS_STORAGE_KEY];
     if (!Array.isArray(raw)) return [];
-    return raw.filter(isSavedRepoEntry);
+    // Identity is case-insensitive (Batch 8): normalise repoId
+    // to lowercase and dedupe case-variant duplicates, keeping
+    // the most recently saved snapshot. (Full saved-entry
+    // validation/dedupe hardening remains Batch 10.)
+    const byId = new Map<string, SavedRepoEntry>();
+    for (const entry of raw.filter(isSavedRepoEntry)) {
+      const normalized = { ...entry, repoId: entry.repoId.toLowerCase() };
+      const existing = byId.get(normalized.repoId);
+      if (!existing || Date.parse(normalized.savedAt) >= Date.parse(existing.savedAt)) {
+        byId.set(normalized.repoId, normalized);
+      }
+    }
+    return [...byId.values()];
   }
 
   async save(entries: SavedRepoEntry[]): Promise<void> {
@@ -75,7 +87,7 @@ export class SavedReposStore {
 
   async isSaved(repoId: string): Promise<boolean> {
     const entries = await this.load();
-    return entries.some((e) => e.repoId === repoId);
+    return entries.some((e) => e.repoId === repoId.toLowerCase());
   }
 
   /** Add a repo, or refresh the saved snapshot if it is already
@@ -85,16 +97,17 @@ export class SavedReposStore {
    *  always allowed. */
   async add(entry: SavedRepoEntry): Promise<AddSavedResult> {
     const entries = await this.load();
-    const index = entries.findIndex((e) => e.repoId === entry.repoId);
+    const normalized = { ...entry, repoId: entry.repoId.toLowerCase() };
+    const index = entries.findIndex((e) => e.repoId === normalized.repoId);
     if (index >= 0) {
-      entries[index] = entry;
+      entries[index] = normalized;
       await this.save(entries);
       return { ok: true, added: false };
     }
     if (entries.length >= MAX_SAVED_REPOS) {
       return { ok: false, reason: 'cap' };
     }
-    entries.push(entry);
+    entries.push(normalized);
     await this.save(entries);
     return { ok: true, added: true };
   }
@@ -102,7 +115,7 @@ export class SavedReposStore {
   /** Remove a repo. Returns true when an entry was removed. */
   async remove(repoId: string): Promise<boolean> {
     const entries = await this.load();
-    const next = entries.filter((e) => e.repoId !== repoId);
+    const next = entries.filter((e) => e.repoId !== repoId.toLowerCase());
     if (next.length === entries.length) return false;
     await this.save(next);
     return true;

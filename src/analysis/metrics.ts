@@ -55,21 +55,35 @@ export function topContributorShare(contributions: number[]): number | null {
   return (Math.max(...contributions) as number) / total;
 }
 
-/** Distinct author logins in a list of commits, restricted to a
- *  window ending at `nowMs`. Commits without a linked login, or
- *  without a date, are ignored (they cannot be attributed). */
+/**
+ * Distinct commit AUTHOR logins in a window ending at `nowMs`
+ * (Batch 8). Identity and date are the author's — never the
+ * committer's, which would invent contributors after a rebase
+ * or web merge. Commits without a linked author login are
+ * ignored (unattributable, and the sample note says so).
+ * `authoredAt === undefined` is a pre-Batch-8 cached sample,
+ * where committedAt is the only date recorded; an explicit
+ * null authoredAt means the author date is unknown and is not
+ * replaced by the committer date.
+ */
 export function distinctCommitters(
-  commits: { authorLogin: string | null; committedAt: string | null }[],
+  commits: {
+    authorLogin: string | null;
+    authoredAt?: string | null;
+    committedAt: string | null;
+  }[],
   windowDays: number,
   nowMs: number,
 ): number {
   const sinceMs = nowMs - windowDays * 86_400_000;
   const logins = new Set<string>();
   for (const commit of commits) {
-    if (!commit.authorLogin || !commit.committedAt) continue;
-    const ms = Date.parse(commit.committedAt);
+    const date = commit.authoredAt === undefined ? commit.committedAt : commit.authoredAt;
+    if (!commit.authorLogin || !date) continue;
+    const ms = Date.parse(date);
     if (Number.isNaN(ms) || ms < sinceMs || ms > nowMs) continue;
-    logins.add(commit.authorLogin);
+    // Logins are case-insensitive identities.
+    logins.add(commit.authorLogin.toLowerCase());
   }
   return logins.size;
 }
@@ -122,7 +136,7 @@ export function daysSinceLatestRelease(
   return Math.min(...days);
 }
 
-/** Bucketed score for "recent contributors" (distinct committers in
+/** Bucketed score for "recent contributors" (distinct authors in
  *  the 90-day sample): 0 → 0, 1 → 30, 2–3 → 60, 4–9 → 85, 10+ → 100. */
 export function recentContributorsScore(distinctCount: number): number {
   if (distinctCount <= 0) return 0;

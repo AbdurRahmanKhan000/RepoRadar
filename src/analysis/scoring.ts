@@ -10,7 +10,7 @@
 //   Community (20%)
 //     contributorCount   100*log10(1+n)/log10(101), capped 100
 //     concentration      100*(1 - topContributorShare)
-//     recentContributors 0→0, 1→30, 2–3→60, 4–9→85, 10+→100 distinct committers in 90d
+//     recentContributors 0→0, 1→30, 2–3→60, 4–9→85, 10+→100 distinct commit authors in 90d
 //   Issue & PR (20%)
 //     issueClosureRatio  closed/(open+closed) in the issue sample * 100
 //     openIssueAge       100*exp(-medianOpenIssueAgeDays/180)
@@ -183,7 +183,7 @@ export function scoreSignals(
       label: 'Distinct contributors in 90 days',
       score: recentContributorsScore(distinct),
       value: distinct,
-      detail: `${distinct} distinct contributors in the last ${WINDOWS.commitSampleDays} days.`,
+      detail: `${distinct} distinct commit authors in the last ${WINDOWS.commitSampleDays} days.`,
     });
   }
 
@@ -434,6 +434,16 @@ function signalLimitation(signal: SignalScore, activity: ActivityData): string |
       'Share divides by contributions from the top-100 contributors only; if more contributors exist, the top share is overstated.',
     );
   }
+  if (signal.key === 'contributorCount' || signal.key === 'concentration') {
+    notes.push(
+      'Contributor sample excludes anonymous contributors (the endpoint is called without anon); bot accounts, when present, are included and labelled in the sample notes.',
+    );
+  }
+  if (signal.key === 'recentContributors') {
+    notes.push(
+      'Counts distinct commit authors by author date; commits without a linked author account cannot be attributed and are excluded. Committer identity is never substituted.',
+    );
+  }
   if (signal.key === 'contributorCount' && activity.truncated.contributors) {
     notes.push('Contributor sample returned a full page of 100; the repository may have more contributors than counted.');
   }
@@ -506,6 +516,27 @@ export function buildReport(
     sampleNotes.push(
       `${label} sample returned a full page — there may be more beyond it, so the sample may not represent the whole repository.`,
     );
+  }
+  if (activity.contributors !== null) {
+    const bots = activity.contributors.filter(
+      (c) => c.isBot === true || c.type === 'Bot' || /\[bot\]$/i.test(c.login),
+    ).length;
+    if (bots > 0) {
+      sampleNotes.push(
+        `Contributor sample includes ${bots} bot account${bots === 1 ? '' : 's'} — contribution volume and concentration can reflect automation, not only people.`,
+      );
+    }
+    sampleNotes.push(
+      'Anonymous contributors are not included in the contributor sample (GitHub only returns them when explicitly requested).',
+    );
+  }
+  if (activity.commits !== null) {
+    const unlinked = activity.commits.filter((c) => !c.authorLogin).length;
+    if (unlinked > 0) {
+      sampleNotes.push(
+        `${unlinked} sampled commit${unlinked === 1 ? ' has' : 's have'} no linked author account and cannot be attributed to a contributor.`,
+      );
+    }
   }
   const failedEndpoints = Object.keys(activity.errors);
   if (failedEndpoints.length > 0) {

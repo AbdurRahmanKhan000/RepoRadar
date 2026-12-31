@@ -9,7 +9,7 @@ export const SIGNAL_FORMULAS: Record<string, string> = {
   recentCommits: '100 × log₁₀(1 + commits in last 30 days) / log₁₀(21), capped at 100',
   contributorCount: '100 × log₁₀(1 + contributors in sample) / log₁₀(101), capped at 100',
   concentration: '100 × (1 − top contributor share of contributions)',
-  recentContributors: 'Distinct committers in 90 days: 0 → 0, 1 → 30, 2–3 → 60, 4–9 → 85, 10+ → 100',
+  recentContributors: 'Distinct commit authors in 90 days (author identity/date, never committer): 0 → 0, 1 → 30, 2–3 → 60, 4–9 → 85, 10+ → 100',
   issueClosureRatio: '100 × closed issues / (open + closed issues in the sample)',
   openIssueAge: '100 × exp(−median open-issue age in days / 180)',
   prMergeRatio: '100 × merged pull requests / (merged + closed-unmerged pull requests in the sample)',

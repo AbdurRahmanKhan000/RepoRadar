@@ -9,7 +9,7 @@
 import { Bar, BarChart, CartesianGrid, Cell, ComposedChart, Line, Pie, PieChart, Tooltip, XAxis, YAxis } from 'recharts';
 
 import type { ActivityData, CommitSample } from '../../src/domain/activity';
-import type { LanguageBreakdown } from '../../src/domain/repository';
+import { formatLanguagePercent, type LanguageBreakdown } from '../../src/domain/repository';
 import type { TrajectoryResult } from '../../src/analysis/trajectory';
 
 /** Distinct, colour-blind-friendlier palette for chart slices/bars.
@@ -128,19 +128,36 @@ export function ActivityChart({ activity, nowMs }: { activity: ActivityData; now
 }
 
 /** Language donut: top 5 languages plus "Other", with a text
- *  legend carrying every name and percentage. */
+ *  legend carrying every name and percentage. Shares come from
+ *  the largest-remainder tenths (sum exactly 100.0); "Other" is
+ *  the sum of the remaining allocated tenths and bytes, so the
+ *  legend always adds up and a sub-tenth share reads "<0.1%". */
 export function LanguageDonut({ languages }: { languages: LanguageBreakdown }) {
   const top = languages.entries.slice(0, 5);
-  const otherPercent = Math.max(0, 100 - top.reduce((sum, e) => sum + e.percent, 0));
-  const data = top.map((e) => ({ name: e.name, value: e.percent }));
-  if (otherPercent > 0 && languages.entries.length > 5) {
-    data.push({ name: 'Other', value: Math.round(otherPercent * 10) / 10 });
+  const rest = languages.entries.slice(5);
+  const data = top.map((e) => ({
+    name: e.name,
+    value: e.percent,
+    label: formatLanguagePercent(e).replace(/\.0%$/, '%'),
+  }));
+  if (rest.length > 0) {
+    const otherBytes = rest.reduce((sum, e) => sum + e.bytes, 0);
+    const otherPercent =
+      Math.round(rest.reduce((sum, e) => sum + e.percent, 0) * 10) / 10;
+    data.push({
+      name: 'Other',
+      value: otherPercent,
+      label: formatLanguagePercent({ bytes: otherBytes, percent: otherPercent }).replace(
+        /\.0%$/,
+        '%',
+      ),
+    });
   }
   return (
     <div
       className="language-donut"
       role="img"
-      aria-label={`Language distribution: ${data.map((d) => `${d.name} ${d.value} percent`).join(', ')}`}
+      aria-label={`Language distribution: ${data.map((d) => `${d.name} ${d.label}`).join(', ')}`}
     >
       <PieChart width={300} height={150}>
         <Pie
@@ -158,7 +175,7 @@ export function LanguageDonut({ languages }: { languages: LanguageBreakdown }) {
             <Cell key={entry.name} fill={CHART_COLORS[i % CHART_COLORS.length]} />
           ))}
         </Pie>
-        <Tooltip formatter={(value) => [`${value}%`, 'Share']} />
+        <Tooltip formatter={(_value, _name, item) => [item?.payload?.label ?? '', 'Share']} />
       </PieChart>
       <ul className="donut-legend" aria-label="Languages by share">
         {data.map((entry, i) => (
@@ -168,7 +185,7 @@ export function LanguageDonut({ languages }: { languages: LanguageBreakdown }) {
               style={{ backgroundColor: CHART_COLORS[i % CHART_COLORS.length] }}
               aria-hidden="true"
             />
-            {entry.name} — {entry.value}%
+            {entry.name} — {entry.label}
           </li>
         ))}
       </ul>

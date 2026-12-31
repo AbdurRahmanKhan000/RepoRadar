@@ -104,7 +104,9 @@ function formatDateTime(iso: string | null, nowMs: number): string {
   return `${when} (${age})`;
 }
 
-function formatCount(n: number): string {
+function formatCount(n: number | null): string {
+  // Unknown stays unknown — never rendered as 0.
+  if (n === null || !Number.isFinite(n)) return 'unknown';
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
   return String(n);
@@ -443,7 +445,7 @@ function App() {
   // --- Build 5: save / compare / export handlers ---
 
   const currentRepoId = report && overview ? report.repoId : null;
-  const isCurrentSaved = currentRepoId !== null && savedRepos.some((e) => e.repoId === currentRepoId);
+  const isCurrentSaved = currentRepoId !== null && savedRepos.some((e) => e.repoId === currentRepoId.toLowerCase());
 
   const toggleSaveCurrent = useCallback(() => {
     if (!overview || !report || !currentRepoId) return;
@@ -1192,8 +1194,15 @@ function App() {
             {facts.description && <p className="description">{facts.description}</p>}
             <p className="badges">
               {facts.archived && <span className="badge warn">Archived</span>}
+              {facts.disabled && <span className="badge warn">Disabled</span>}
+              {facts.isTemplate && <span className="badge">Template</span>}
+              {facts.sizeKb === 0 && facts.pushedAt === null && (
+                <span className="badge warn">Empty repository</span>
+              )}
               {facts.isFork && <span className="badge">Fork</span>}
-              {facts.licenseSpdxId && <span className="badge">{facts.licenseSpdxId}</span>}
+              {facts.licenseSpdxId && facts.licenseSpdxId !== 'NOASSERTION' && (
+                <span className="badge">{facts.licenseSpdxId}</span>
+              )}
               {facts.primaryLanguage && <span className="badge">{facts.primaryLanguage}</span>}
               <span className="badge">Default branch: {facts.defaultBranch}</span>
             </p>

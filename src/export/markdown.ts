@@ -8,7 +8,7 @@
 import { gradeLabel } from '../analysis/scoring';
 import type { ActivityData } from '../domain/activity';
 import type { RepositoryReport } from '../domain/report';
-import type { OverviewResult } from '../domain/repository';
+import { formatLanguagePercent, type OverviewResult } from '../domain/repository';
 import { buildCompareRows, type CompareEntry } from '../compare/compare';
 
 function confidenceText(confidence: RepositoryReport['confidence']): string {
@@ -90,7 +90,7 @@ export function reportToMarkdown(
   if (overview.languages && overview.languages.entries.length > 0) {
     lines.push('## Languages', '');
     for (const entry of overview.languages.entries) {
-      lines.push(`- ${entry.name}: ${entry.percent}%`);
+      lines.push(`- ${entry.name}: ${formatLanguagePercent(entry)}`);
     }
     lines.push('');
   }
@@ -100,7 +100,7 @@ export function reportToMarkdown(
     '',
     `- Stars: ${facts.stars}`,
     `- Forks: ${facts.forks}`,
-    `- Watchers: ${facts.watchers}`,
+    `- Watchers: ${facts.watchers === null ? 'unknown' : facts.watchers}`,
     `- Open issues (includes open pull requests): ${facts.openIssuesCount}`,
     `- Contributors (sample): ${contributors}`,
     `- Last push: ${facts.pushedAt ?? 'unknown'}`,

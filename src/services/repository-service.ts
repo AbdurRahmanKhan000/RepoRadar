@@ -23,6 +23,9 @@ import { normalizeActivityData } from '../domain/activity';
 import type { RepositoryReport } from '../domain/report';
 import {
   ProviderError,
+  formatLanguagePercent,
+  normalizeCachedFacts,
+  normalizeCachedLanguages,
   toErrorData,
   type EvidenceItem,
   type LanguageBreakdown,
@@ -147,8 +150,21 @@ export class RepositoryService {
     // Always read the cache first, even on force-refresh: the
     // cached copy is the fallback when the live request fails.
     // Force-refresh only skips the "fresh enough" shortcut below.
-    const cachedRepo = await this.cache.getWithTtl<RepositoryFacts>(repoKey, CORE_TTL_MS);
-    const cachedLang = await this.cache.getWithTtl<LanguageBreakdown>(langKey, LANGUAGES_TTL_MS);
+    const rawCachedRepo = await this.cache.getWithTtl<RepositoryFacts>(repoKey, CORE_TTL_MS);
+    const rawCachedLang = await this.cache.getWithTtl<LanguageBreakdown>(langKey, LANGUAGES_TTL_MS);
+    // Cached values are untrusted (Batch 8): validate/repair
+    // counts, dates, canonical identity, watchers provenance and
+    // language percentages; an unrepairable entry is no cache.
+    const sanitizedFacts = rawCachedRepo ? normalizeCachedFacts(rawCachedRepo.entry.value) : null;
+    const cachedRepo =
+      rawCachedRepo && sanitizedFacts
+        ? { ...rawCachedRepo, entry: { ...rawCachedRepo.entry, value: sanitizedFacts } }
+        : null;
+    const sanitizedLang = rawCachedLang ? normalizeCachedLanguages(rawCachedLang.entry.value) : null;
+    const cachedLang =
+      rawCachedLang && sanitizedLang
+        ? { ...rawCachedLang, entry: { ...rawCachedLang.entry, value: sanitizedLang } }
+        : null;
 
     const repoFresh = !options.forceRefresh && cachedRepo !== null && !cachedRepo.stale;
     const langFresh = !options.forceRefresh && cachedLang !== null && !cachedLang.stale;
@@ -255,6 +271,33 @@ export class RepositoryService {
       throw repoOutcome.error ?? new ProviderError('UNKNOWN', 'Repository could not be loaded.');
     }
 
+    // Canonical write-through: when the API identity differs
+    // from the requested spelling (rename/case), also store
+    // under the canonical keys so the next open by the real
+    // name hits this cache instead of spending again.
+    const canonicalRepoKey = cacheKeyForRepo(
+      ref.platform,
+      repoOutcome.facts.owner,
+      repoOutcome.facts.name,
+    );
+    if (canonicalRepoKey !== repoKey) {
+      await this.cache.set(canonicalRepoKey, {
+        value: repoOutcome.facts,
+        fetchedAt: repoOutcome.facts.fetchedAt,
+        etag: cachedRepo?.entry.etag ?? null,
+      });
+      if (langOutcome.languages) {
+        await this.cache.set(
+          cacheKeyForLanguages(ref.platform, repoOutcome.facts.owner, repoOutcome.facts.name),
+          {
+            value: langOutcome.languages,
+            fetchedAt: langOutcome.languages.fetchedAt,
+            etag: cachedLang?.entry.etag ?? null,
+          },
+        );
+      }
+    }
+
     options.onProgress?.('done');
     return this.buildResult(ref, repoOutcome.facts, langOutcome.languages, {
       fromCache: repoFresh && langFresh,
@@ -310,8 +353,15 @@ export class RepositoryService {
       rateLimit: overview.rateLimit,
     };
 
-    const { activity, deferredTrajectory } = await this.getActivity(ref, options, budget);
-    const supplyChain = await this.getSupplyChain(ref, options, nowMs, budget);
+    // Activity/supply-chain fetch and cache under the canonical
+    // API identity, not the URL spelling that was opened.
+    const canonicalRef: RepoRef = {
+      ...ref,
+      owner: overview.facts.owner,
+      repo: overview.facts.name,
+    };
+    const { activity, deferredTrajectory } = await this.getActivity(canonicalRef, options, budget);
+    const supplyChain = await this.getSupplyChain(canonicalRef, options, nowMs, budget);
 
     const report = buildReport(overview.facts, activity, {
       nowMs,
@@ -351,15 +401,25 @@ export class RepositoryService {
     ref: RepoRef,
     nowMs: number = Date.now(),
   ): Promise<{ overview: OverviewResult; report: RepositoryReport } | null> {
-    const cachedRepo = await this.cache.getWithTtl<RepositoryFacts>(
+    const rawCachedRepo = await this.cache.getWithTtl<RepositoryFacts>(
       cacheKeyForRepo(ref.platform, ref.owner, ref.repo),
       CORE_TTL_MS,
     );
-    if (!cachedRepo) return null;
-    const cachedLang = await this.cache.getWithTtl<LanguageBreakdown>(
+    const sanitizedFacts = rawCachedRepo ? normalizeCachedFacts(rawCachedRepo.entry.value) : null;
+    if (!rawCachedRepo || !sanitizedFacts) return null;
+    const cachedRepo = {
+      ...rawCachedRepo,
+      entry: { ...rawCachedRepo.entry, value: sanitizedFacts },
+    };
+    const rawCachedLang = await this.cache.getWithTtl<LanguageBreakdown>(
       cacheKeyForLanguages(ref.platform, ref.owner, ref.repo),
       LANGUAGES_TTL_MS,
     );
+    const sanitizedLang = rawCachedLang ? normalizeCachedLanguages(rawCachedLang.entry.value) : null;
+    const cachedLang =
+      rawCachedLang && sanitizedLang
+        ? { ...rawCachedLang, entry: { ...rawCachedLang.entry, value: sanitizedLang } }
+        : null;
     const cachedActivity = await this.cache.getWithTtl<ActivityData>(
       cacheKeyForActivity(ref.platform, ref.owner, ref.repo),
       ACTIVITY_TTL_MS,
@@ -706,14 +766,19 @@ export class RepositoryService {
     if (languages) {
       evidence.push({
         key: 'languages',
-        value: languages.entries.map((e) => `${e.name} ${e.percent}%`).join(', ') || 'none reported',
+        value:
+          languages.entries.map((e) => `${e.name} ${formatLanguagePercent(e)}`).join(', ') ||
+          'none reported',
         source: 'GET /repos/{owner}/{repo}/languages',
         observedAt: languages.fetchedAt,
-        limitation: 'Byte counts from GitHub; percentages are rounded to 1 decimal.',
+        limitation:
+          'Byte counts from GitHub; shares are allocated in tenths by largest remainder so they sum to exactly 100.0%.',
       });
     }
     return {
-      ref,
+      // The overview identity is canonical (from the API facts),
+      // even when the panel was opened via an old/case-variant URL.
+      ref: { ...ref, owner: facts.owner, repo: facts.name },
       facts,
       languages,
       languagesError: opts.languagesError,

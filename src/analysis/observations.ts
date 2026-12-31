@@ -37,6 +37,15 @@ export function generateObservations(
   if (facts.archived) {
     caution.push('Archived — no longer maintained. The repository is read-only on GitHub.');
   }
+  if (facts.disabled) {
+    caution.push('Disabled on GitHub — access to this repository has been disabled.');
+  }
+  if (facts.isTemplate) {
+    good.push('Template repository — it is meant to be copied as a starting point, so low activity is expected.');
+  }
+  if (facts.sizeKb === 0 && facts.pushedAt === null) {
+    caution.push('Empty repository — no commits have been pushed yet, so activity signals have nothing to measure.');
+  }
 
   // --- Maintenance ---
   const days = daysSince(facts.pushedAt, nowMs);
@@ -78,9 +87,9 @@ export function generateObservations(
   if (!recentContributors || recentContributors.score === null) {
     unknown.push('Recent contributor activity is unknown — the commit sample could not be collected.');
   } else if (typeof recentContributors.value === 'number' && recentContributors.value >= 10) {
-    good.push(`${recentContributors.value} distinct contributors in the last 90 days.`);
+    good.push(`${recentContributors.value} distinct commit authors in the last 90 days.`);
   } else if (typeof recentContributors.value === 'number' && recentContributors.value === 0) {
-    caution.push('No distinct contributors in the last 90 days.');
+    caution.push('No distinct commit authors in the last 90 days.');
   }
 
   const contributorCount = findSignal(signals, 'contributorCount');

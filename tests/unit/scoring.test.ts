@@ -60,7 +60,7 @@ describe('scoring — active repo (react-like)', () => {
   it('observes the evidence in plain language', () => {
     expect(report.observations.good).toContain('Pushed 1 day ago — recent maintenance activity is visible.');
     expect(report.observations.good).toContain('50 commits in the last 30 days.');
-    expect(report.observations.good).toContain('12 distinct contributors in the last 90 days.');
+    expect(report.observations.good).toContain('12 distinct commit authors in the last 90 days.');
     expect(report.observations.good).toContain('6 releases in the last 12 months.');
     expect(report.observations.caution).toHaveLength(0);
   });
