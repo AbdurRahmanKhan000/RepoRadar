@@ -35,7 +35,7 @@ describe('scoring — active repo (react-like)', () => {
     expect(report.coverage).toBe(100);
     expect(report.confidence).toBe('high');
     expect(report.provisional).toBe(false);
-    expect(report.scoreModelVersion).toBe('1.0.0');
+    expect(report.scoreModelVersion).toBe('1.1.0');
   });
 
   it('scores each category from its signals', () => {
@@ -76,7 +76,7 @@ describe('scoring — archived repo', () => {
   const report = buildReport(facts, activity, { nowMs: FIXED_NOW, evidence: [] });
 
   it('scores ~18, grade F, with the archived observation', () => {
-    expect(report.overallScore).toBeCloseTo(18.1, 0);
+    expect(report.overallScore).toBeCloseTo(18.3, 0);
     expect(report.grade).toBe('F');
     expect(report.coverage).toBeCloseTo(93.3, 1);
     expect(report.confidence).toBe('high');
@@ -97,8 +97,11 @@ describe('scoring — tiny new repo', () => {
   const { facts, activity } = tinyRepo();
   const report = buildReport(facts, activity, { nowMs: FIXED_NOW, evidence: [] });
 
-  it('scores ~31, grade F, medium confidence at 72.5% coverage', () => {
-    expect(report.overallScore).toBeCloseTo(30.8, 0);
+  it('scores ~33, grade F, medium confidence at 72.5% coverage', () => {
+    // Model 1.1.0: 30.8 under 1.0.0. The lone release-frequency
+    // signal (10) no longer carries the full 15% release category;
+    // it carries only its own 7.5% signal weight.
+    expect(report.overallScore).toBeCloseTo(33, 0);
     expect(report.grade).toBe('F');
     expect(report.coverage).toBeCloseTo(72.5, 1);
     expect(report.confidence).toBe('medium');
@@ -115,9 +118,12 @@ describe('scoring — tiny new repo', () => {
     expect(category(report, 'releases').score).toBe(10);
   });
 
-  it('renormalizes weights over available categories only', () => {
-    // Issues (20%) is unknown, so the overall is the weighted mean
-    // over the other 80% of weight — not dragged down by a silent 0.
+  it('weights by available signal weight only', () => {
+    // Issues (20%) is unknown and release-recency is missing, so
+    // the overall divides by the 72.5% available signal weight —
+    // coverage and overall use the same denominator (model 1.1.0),
+    // and missing signals are not dragged in as silent 0s.
+    expect(report.coverage).toBeCloseTo(72.5, 1);
     expect(report.overallScore).toBeGreaterThan(25);
   });
 });
@@ -126,8 +132,10 @@ describe('scoring — active repo with no releases', () => {
   const { facts, activity } = noReleaseRepo();
   const report = buildReport(facts, activity, { nowMs: FIXED_NOW, evidence: [] });
 
-  it('scores ~82, grade B, and says plainly that no releases exist', () => {
-    expect(report.overallScore).toBeCloseTo(81.9, 0);
+  it('scores ~88, grade B, and says plainly that no releases exist', () => {
+    // Model 1.1.0: 81.9 under 1.0.0, where release-frequency (10)
+    // alone carried the full 15% category. It now carries 7.5%.
+    expect(report.overallScore).toBeCloseTo(87.7, 0);
     expect(report.grade).toBe('B');
     expect(report.coverage).toBeCloseTo(92.5, 1);
     expect(report.observations.caution).toContain('No releases published — release recency cannot be assessed.');
@@ -145,7 +153,7 @@ describe('scoring — truncated sample caps confidence', () => {
     expect(report.coverage).toBe(100);
     expect(report.confidence).toBe('medium');
     expect(report.sampleNotes).toContain(
-      'Contributor sample capped at its page limit — the sample may not represent the whole repository.',
+      'Contributor sample returned a full page — there may be more beyond it, so the sample may not represent the whole repository.',
     );
   });
 });

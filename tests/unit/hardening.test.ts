@@ -301,7 +301,7 @@ describe('RepositoryService — private / rate-limited / archived', () => {
     expect(report.observations.caution).toContain(
       'Archived — no longer maintained. The repository is read-only on GitHub.',
     );
-    expect(report.overallScore).toBeCloseTo(18.1, 0);
+    expect(report.overallScore).toBeCloseTo(18.3, 0);
   });
 
   it('caps confidence at Medium and notes the sample when a page is truncated', async () => {
@@ -313,7 +313,7 @@ describe('RepositoryService — private / rate-limited / archived', () => {
     const { report } = await service.getReport(ref, { nowMs: FIXED_NOW });
     expect(report.confidence).toBe('medium');
     expect(report.sampleNotes).toContain(
-      'Contributor sample capped at its page limit — the sample may not represent the whole repository.',
+      'Contributor sample returned a full page — there may be more beyond it, so the sample may not represent the whole repository.',
     );
   });
 });

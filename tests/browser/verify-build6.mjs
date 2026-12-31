@@ -128,8 +128,8 @@ await page.goto('https://github.com/old/archived-lib', { waitUntil: 'domcontentl
 await page.waitForTimeout(2500);
 const panel = await context.newPage();
 await panel.goto(`chrome-extension://${extId}/sidepanel.html`);
-let text = await waitForText(panel, '18.1');
-check('archived repo scores 18.1 (F)', text.includes('18.1') && text.includes('F'));
+let text = await waitForText(panel, '18.3');
+check('archived repo scores 18.3 (F)', text.includes('18.3') && text.includes('F'));
 check('archived repo shows the Archived badge', text.includes('Archived'));
 check('archived repo shows the archived observation', text.includes('Archived — no longer maintained'));
 // No rate-limit line on the cache path (rateLimit is null when served from cache).
@@ -140,7 +140,7 @@ await page.goto('https://github.com/big/huge-repo', { waitUntil: 'domcontentload
 text = await waitForText(panel, '94.3', 15000);
 check('large repo scores 94.3', text.includes('94.3'));
 check('truncated sample caps confidence at Medium', text.includes('Medium confidence'));
-check('truncated sample note is shown', text.includes('Contributor sample capped at its page limit'));
+check('truncated sample note is shown', text.includes('Contributor sample returned a full page — there may be more beyond it'));  // Batch 4 wording
 check('large repo still renders all six category rows', (await panel.evaluate(() => document.querySelectorAll('.cat-row').length)) === 6);
 const refreshEnabled = await panel.evaluate(() => {
   const btn = document.querySelector('button.refresh');

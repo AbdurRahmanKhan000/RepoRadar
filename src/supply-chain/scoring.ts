@@ -1,5 +1,5 @@
 // Supply-chain risk scoring — 0.3.0. Pure and deterministic:
-// same inputs → same score. The health score (model 1.0.0) is
+// same inputs → same score. The health score (model 1.1.0) is
 // untouched by this module; this score feeds the verdict only.
 //
 // FORMULA (supply-chain risk model 1.0.0) — start at 100:

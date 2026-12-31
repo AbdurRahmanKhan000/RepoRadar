@@ -1,4 +1,15 @@
-// Scoring model v1.0.0 — spec §6.1 (versioned config).
+// Scoring model v1.1.0 — spec §6.1 (versioned config).
+//
+// 1.1.0 (Batch 4 correctness): the overall score is now weighted by
+// AVAILABLE SIGNAL weight, not renormalised over available
+// categories. Under 1.0.0 one available signal in a category
+// silently carried that category's full weight (e.g. 1 of 7 docs
+// signals at 100 lifted an otherwise-50 repo from 50.8 to 55.0).
+// Category display scores remain means of available signals.
+// Grade, confidence and provisional thresholds are decided on
+// UNROUNDED values; rounding to 1 decimal is display/storage only,
+// so 39.96% coverage is provisional even though it displays 40.0,
+// and an unrounded 89.95 is grade B even though it displays 90.0.
 // Weights are a proposed baseline, NOT scientifically validated
 // (spec §6.1); they live here so they can be tuned only after a
 // representative benchmark, and every saved report carries the
@@ -25,7 +36,8 @@ export type CategoryKey =
 export interface CategoryDef {
   key: CategoryKey;
   label: string;
-  /** Weight in the overall score (0–1). Sums to 1.0. */
+  /** Category weight (0–1), split equally among its signals.
+   *  Sums to 1.0 across categories. */
   weight: number;
   /** Signal keys in this category, in display order. */
   signals: readonly string[];
@@ -126,7 +138,10 @@ export const WINDOWS = {
 } as const;
 
 /** Sample limits per endpoint (1 page each). A page returning
- *  exactly its limit is recorded as truncated. */
+ *  exactly its limit is recorded as possibly truncated: it may be
+ *  the complete list or the first page of a longer one — without
+ *  Link headers (Batch 8) the two cannot be told apart, so the
+ *  evidence wording says "may", never "is". */
 export const SAMPLE_LIMITS = {
   contributors: 100,
   commits: 100,

@@ -35,7 +35,7 @@ export interface CategoryScore {
   /** Mean of the category's available signals, 0–100, or null when
    *  no signal in the category could be scored. */
   score: number | null;
-  /** Weight in the overall score (0–1), before renormalization. */
+  /** Category weight (0–1), split equally among its signals. */
   weight: number;
   evidenceKeys: string[];
   status: CategoryStatus;
@@ -53,9 +53,10 @@ export interface Observations {
 
 export interface RepositoryReport {
   repoId: string;
-  /** Weighted score over available categories only, 0–100.
-   *  Null when coverage < 40% — the report is provisional and
-   *  there is not enough data to score (spec §6.3). */
+  /** Signal-weighted score over available signals only, 0–100
+   *  (model 1.1.0), rounded to 1 decimal for display; grade is
+   *  decided on the unrounded value. Null when coverage < 40% —
+   *  the report is provisional (spec §6.3). */
   overallScore: number | null;
   grade: Grade | null;
   /** 0–100: weight of available signals / total signal weight. */
@@ -68,7 +69,7 @@ export interface RepositoryReport {
   observations: Observations;
   evidence: EvidenceItem[];
   generatedAt: string;
-  /** Sampling caveats, e.g. "Contributor sample capped at 100". */
+  /** Sampling caveats, e.g. a sample that returned a full page. */
   sampleNotes: string[];
   /** True when any part of the underlying data is stale cached data. */
   stale: boolean;

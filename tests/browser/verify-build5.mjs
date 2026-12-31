@@ -49,8 +49,8 @@ for (let i = 0; i < 30; i++) { sw = context.serviceWorkers().find((w) => w.url()
 const extId = new URL(sw.url()).hostname;
 
 // Seed FRESH repo + languages + activity caches for four repos:
-// react/react (active, expected 94.3), test/tiny (~30.8),
-// test/old (archived, ~18.1), test/plain (active, no releases, ~81.9).
+// react/react (active, expected 94.3), test/tiny (~33),
+// test/old (archived, ~18.3), test/plain (active, no releases, ~87.7).
 const now = new Date().toISOString();
 await sw.evaluate((fetchedAt) => {
   const isoDaysAgo = (days) => new Date(Date.now() - days * 86_400_000).toISOString();
@@ -185,7 +185,7 @@ await panel.getByRole('button', { name: /^Compare \(3 selected\)/ }).click();
 text = await waitForText(panel, 'Overall score');
 check('compare table renders with all three repos', text.includes('react/react') && text.includes('test/tiny') && text.includes('test/old'));
 check('compare table highlights a best value', text.includes('★ Best'));
-check('compare table shows overall scores', text.includes('94.3') && text.includes('18.1'));
+check('compare table shows overall scores', text.includes('94.3') && text.includes('18.3'));
 check('compare table has all six category rows', ['Maintenance', 'Community', 'Issue & PR workflow', 'Release hygiene', 'Documentation & hygiene', 'Adoption context'].every((l) => text.includes(l)));
 
 // Download comparison (Markdown): observe the download, save it,
@@ -205,7 +205,7 @@ try {
   compareDownloadOk = await downloadAndCheck(
     'Download comparison (Markdown)',
     '/tmp/rr-downloads5/comparison.md',
-    ['# RepoRadar comparison', 'react/react', 'test/tiny', 'Overall score', '★ Best', '94.3', '18.1'],
+    ['# RepoRadar comparison', 'react/react', 'test/tiny', 'Overall score', '★ Best', '94.3', '18.3'],
   );
   console.log('  comparison download saved to /tmp/rr-downloads5/comparison.md');
 } catch (e) {
@@ -216,14 +216,14 @@ check('comparison export downloads with correct content', compareDownloadOk);
 check('comparison export produces no error', !text.includes('Export failed'));
 
 // Back to the report, then export JSON + Markdown for the current
-// repo (test/plain, 81.9) and verify the downloaded content.
+// repo (test/plain, 87.7) and verify the downloaded content.
 await panel.getByRole('button', { name: 'Back to report' }).click();
 await waitForText(panel, 'Download JSON');
 let jsonOk = false;
 try {
   jsonOk = await downloadAndCheck('Download JSON', '/tmp/rr-downloads5/report.json', [
-    '"overallScore": 81.9',
-    '"scoreModelVersion": "1.0.0"',
+    '"overallScore": 87.7',  // model 1.1.0 signal weighting (was 87.7)
+    '"scoreModelVersion": "1.1.0"',  // model 1.1.0 (Batch 4)
     '"repoId": "github:test/plain"',
     'not proof of code quality',
   ]);
@@ -235,7 +235,7 @@ let mdOk = false;
 try {
   mdOk = await downloadAndCheck('Download Markdown', '/tmp/rr-downloads5/report.md', [
     '# RepoRadar report: test/plain',
-    '**Score:** 81.9 / 100, grade B',
+    '**Score:** 87.7 / 100, grade B',
     '**Coverage:**',
     'GET /repos/{owner}/{repo}',
     'not proof of code quality, security, or safety',
@@ -249,8 +249,8 @@ check('report exports produce no error', !text.includes('Export failed'));
 
 // Open a saved repo in place, then remove one.
 await panel.getByRole('button', { name: 'test/tiny', exact: true }).click();
-text = await waitForText(panel, '30.8');
-check('opening a saved repo re-analyzes it in place (30.8)', text.includes('30.8'));
+text = await waitForText(panel, '33');
+check('opening a saved repo re-analyzes it in place (33)', text.includes('33'));
 await panel.getByRole('button', { name: 'Remove test/plain from saved repositories' }).click();
 text = await waitForText(panel, 'Saved repositories (3/50)');
 check('removing a saved repo updates the list', text.includes('Saved repositories (3/50)'));

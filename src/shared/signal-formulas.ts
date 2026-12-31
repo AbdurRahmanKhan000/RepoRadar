@@ -1,6 +1,6 @@
 // Display formulas for the evidence drawer — Build 4.
 // These strings describe the formulas in src/analysis/scoring.ts
-// (score model 1.0.0) for the UI only. They never compute anything:
+// (score model 1.1.0) for the UI only. They never compute anything:
 // the numbers always come from the report. If a formula changes in
 // scoring.ts, the model version must change and this map with it.
 

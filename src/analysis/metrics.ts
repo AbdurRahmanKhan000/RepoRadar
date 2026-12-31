@@ -146,6 +146,36 @@ export function releaseFrequencyScore(count12mo: number): number {
 /** Round a score to 1 decimal for display/storage. Scores are
  *  computed at full precision and rounded only at the end, so two
  *  runs of the same inputs stay byte-identical. */
+/** Full calendar months elapsed between an ISO timestamp and
+ *  `nowMs` (UTC calendar), e.g. Jan 31 → Feb 28 is 0 full months,
+ *  Jan 15 → Mar 15 is 2. Null when unparseable; future dates
+ *  clamp to 0. Used instead of days/30, which overstates age
+ *  (finding 32). */
+export function calendarMonthsSince(iso: string | null | undefined, nowMs: number): number | null {
+  if (!iso) return null;
+  const startMs = Date.parse(iso);
+  if (Number.isNaN(startMs)) return null;
+  if (startMs >= nowMs) return 0;
+  const start = new Date(startMs);
+  const end = new Date(nowMs);
+  let months =
+    (end.getUTCFullYear() - start.getUTCFullYear()) * 12 +
+    (end.getUTCMonth() - start.getUTCMonth());
+  // The month anniversary has not been reached yet this month.
+  if (
+    end.getUTCDate() < start.getUTCDate() ||
+    (end.getUTCDate() === start.getUTCDate() &&
+      (end.getUTCHours() < start.getUTCHours() ||
+        (end.getUTCHours() === start.getUTCHours() &&
+          (end.getUTCMinutes() < start.getUTCMinutes() ||
+            (end.getUTCMinutes() === start.getUTCMinutes() &&
+              end.getUTCSeconds() < start.getUTCSeconds())))))
+  ) {
+    months -= 1;
+  }
+  return Math.max(0, months);
+}
+
 export function round1(n: number): number {
   return Math.round(n * 10) / 10;
 }

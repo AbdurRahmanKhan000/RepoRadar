@@ -57,7 +57,7 @@ describe('compare table', () => {
     expect(keys).toContain('issueClosure');
 
     const overall = rows.find((r) => r.key === 'overall') as (typeof rows)[number];
-    expect(overall.values).toEqual([94.2, 18.1]);
+    expect(overall.values).toEqual([94.2, 18.3]);
     const stars = rows.find((r) => r.key === 'stars') as (typeof rows)[number];
     expect(stars.values).toEqual([250000, 500]);
   });
@@ -91,7 +91,7 @@ describe('compare table', () => {
     ];
     const rows = buildCompareRows(entries);
     const overall = rows.find((r) => r.key === 'overall') as (typeof rows)[number];
-    expect(overall.values).toEqual([30.8, 30.8]);
+    expect(overall.values).toEqual([33, 33]);
     expect(overall.best).toEqual([true, true]);
     // Tiny repo has no issues in the sample: closure is null in
     // both columns, so neither is best.

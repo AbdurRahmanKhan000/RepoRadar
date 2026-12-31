@@ -19,6 +19,6 @@ describe('RepoRadar foundation constants', () => {
   it('pins the scoring model version from spec §6.1', () => {
     // Every saved report must carry this, so a score is traceable
     // to the model that produced it.
-    expect(SCORE_MODEL_VERSION).toBe('1.0.0');
+    expect(SCORE_MODEL_VERSION).toBe('1.1.0');
   });
 });

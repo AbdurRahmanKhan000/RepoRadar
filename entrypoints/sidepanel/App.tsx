@@ -12,7 +12,7 @@ import type { ConnectionProbeResult } from '../../src/diagnostics/connection';
 import type { CategoryScore, RepositoryReport } from '../../src/domain/report';
 import type { OverviewResult, ProviderErrorData, RateLimitInfo } from '../../src/domain/repository';
 import { formatCountdown, rateLimitWaitUntilMs, resetInLabel } from '../../src/api/rate-limit';
-import { APP_VERSION } from '../../src/shared/constants';
+import { APP_VERSION, SCORE_MODEL_VERSION } from '../../src/shared/constants';
 import { errorRetryAction, isRefreshDisabled } from '../../src/shared/rate-limit-ui';
 import { buildCompareRows, canAddToCompare, type CompareEntry } from '../../src/compare/compare';
 import { compareExportFilename, downloadFile, exportFilename } from '../../src/export/download';
@@ -1208,8 +1208,8 @@ function App() {
           <section className="card" aria-label="Evidence and rate limit" id="evidence-section">
             <h3>Evidence</h3>
             <p className="muted small">
-              Fetched {new Date(facts.fetchedAt).toLocaleString()} from api.github.com · Score model
-              1.0.0
+              Fetched {new Date(facts.fetchedAt).toLocaleString()} from api.github.com · Score model{' '}
+              {report?.scoreModelVersion ?? SCORE_MODEL_VERSION}
             </p>
             <ul className="evidence">
               {overview.evidence.map((item) => (

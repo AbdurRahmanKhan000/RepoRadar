@@ -1,5 +1,5 @@
 // Supply-chain risk signals — 0.3.0 ("Trust" release).
-// The 0–100 health score (model 1.0.0) does NOT change because of
+// The 0–100 health score (model 1.1.0) does NOT change because of
 // anything in this module: supply-chain data feeds the verdict
 // only. The language here is deliberate — "supply-chain risk
 // signals", never "secure" or "safe". A dependency with a known

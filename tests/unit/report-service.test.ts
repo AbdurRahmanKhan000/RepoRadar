@@ -131,7 +131,7 @@ describe('RepositoryService.getReport', () => {
     expect(report.grade).toBe('A');
     expect(report.coverage).toBe(100);
     expect(report.confidence).toBe('high');
-    expect(report.scoreModelVersion).toBe('1.0.0');
+    expect(report.scoreModelVersion).toBe('1.1.0');
     expect(report.generatedAt).toBe(new Date(FIXED_NOW).toISOString());
     expect(report.stale).toBe(false);
   });
@@ -224,7 +224,7 @@ describe('RepositoryService.getReport', () => {
     expect(overview.stale).toBe(true);
     expect(overview.liveError?.code).toBe('NETWORK_ERROR');
     expect(report.stale).toBe(true);
-    expect(report.overallScore).toBeCloseTo(18.1, 0);
+    expect(report.overallScore).toBeCloseTo(18.3, 0);
   });
 
   it('returns the 0.3.0 trust layers with the report (health score unchanged)', async () => {
@@ -254,7 +254,7 @@ describe('RepositoryService.getReport', () => {
     fakeProvider.getCommunityProfile.mockResolvedValue(fetchResult(activity.communityProfile));
     fakeProvider.getCiPresence.mockResolvedValue(fetchResult(activity.ciWorkflowsPresent));
     const { report, verdict } = await service.getReport(ref, { nowMs: FIXED_NOW, forceRefresh: true });
-    expect(report.overallScore).toBeCloseTo(18.1, 0);
+    expect(report.overallScore).toBeCloseTo(18.3, 0);
     expect(verdict.label).toBe('avoid');
     expect(verdict.reasons[0]?.evidenceKey).toBe('archived');
   });

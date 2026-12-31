@@ -1,4 +1,7 @@
 // Coverage / confidence / provisional logic — spec §6.3.
+// Callers pass UNROUNDED coverage (model 1.1.0): thresholds are
+// decided before display rounding, so 39.96% is provisional and
+// 84.96% is Medium even though they display as 40.0 / 85.0.
 // Coverage is the weight of the signals that could be scored,
 // divided by the total signal weight, expressed 0–100. Confidence
 // is qualitative: High ≥85%, Medium 65–84%, Low <65%. Two caps:

@@ -11,7 +11,7 @@
 import type { ActivityData } from '../domain/activity';
 import type { RepositoryFacts } from '../domain/repository';
 import type { Observations, SignalScore } from '../domain/report';
-import { daysSince } from './metrics';
+import { calendarMonthsSince, daysSince } from './metrics';
 import { WINDOWS } from './model-v1';
 
 function findSignal(signals: SignalScore[], key: string): SignalScore | undefined {
@@ -122,10 +122,14 @@ export function generateObservations(
     unknown.push('Pull-request merge behaviour is unknown — no pull requests in the sample.');
   } else if (typeof prMerge.value === 'number') {
     const pct = Math.round(prMerge.value * 100);
+    // Denominator is DECIDED pull requests only (merged or
+    // closed unmerged; open excluded) — say so (finding 32).
     if (prMerge.value >= 0.7) {
-      good.push(`${pct}% of sampled pull requests were merged.`);
+      good.push(`${pct}% of decided sampled pull requests were merged (open pull requests excluded).`);
     } else if (prMerge.value < 0.3) {
-      caution.push(`Only ${pct}% of sampled pull requests were merged.`);
+      caution.push(
+        `Only ${pct}% of decided sampled pull requests were merged (open pull requests excluded).`,
+      );
     }
   }
 
@@ -139,8 +143,18 @@ export function generateObservations(
     if (daysSinceRelease <= 90) {
       good.push(`Latest release was ${daysSinceRelease} ${plural(daysSinceRelease, 'day', 'days')} ago.`);
     } else if (daysSinceRelease > 365) {
-      const months = Math.round(daysSinceRelease / 30);
-      caution.push(`No release in ${months} months.`);
+      // Calendar months since the latest release, not days/30.
+      const latestReleaseAt = (activity.releases ?? [])
+        .map((r) => r.publishedAt)
+        .filter((d): d is string => d !== null)
+        .sort()
+        .at(-1);
+      const months = calendarMonthsSince(latestReleaseAt, nowMs);
+      caution.push(
+        months === null
+          ? `No release in ${daysSinceRelease} days.`
+          : `No release in ${months} calendar months.`,
+      );
     }
   }
   if (!releaseFrequency || releaseFrequency.score === null) {
@@ -174,7 +188,9 @@ export function generateObservations(
     caution.push(`No ${missingDocs.join(', ')} found.`);
   }
   if (missingDocs.length === 0 && !docsUnknown) {
-    good.push('README, license, contributing guide, templates and CI workflows are all present.');
+    good.push(
+      'README, license, contributing guide, code of conduct, issue and pull request templates, and CI workflows are all present.',
+    );
   }
   if (docsUnknown) {
     unknown.push('Some documentation signals could not be checked — the community profile or CI check failed.');

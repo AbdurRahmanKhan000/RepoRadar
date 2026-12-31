@@ -2,7 +2,7 @@
 // function takes `nowMs` explicitly and never reads the clock, the
 // network, or randomness. Same inputs → same report, byte for byte.
 //
-// FORMULAS (score model 1.0.0) — every signal 0–100, null when its
+// FORMULAS (score model 1.1.0) — every signal 0–100, null when its
 // evidence is missing (missing is never silently 0):
 //   Maintenance (25%)
 //     daysSincePush      100*exp(-days/120)
@@ -26,9 +26,18 @@
 //     stars 100*log10(1+stars)/log10(10001), capped 100
 //     forks 100*log10(1+forks)/log10(1001), capped 100
 //
-// Category score = mean of its available signals. Overall = weighted
-// sum over AVAILABLE categories only, weights renormalized to 100%.
-// Coverage = weight of available signals / total signal weight.
+// Category score (display) = mean of its available signals.
+// Overall (model 1.1.0) = Σ(signal score × signal weight) /
+// Σ(available signal weight), where a signal's weight is its
+// category weight divided by the number of signals in that
+// category. A missing signal therefore removes only its own
+// weight — under 1.0.0 a single available signal carried its
+// whole category's weight in the overall. Coverage = available
+// signal weight / total signal weight, the same denominator, so
+// overall and coverage can no longer disagree about how much
+// evidence backs the score. Grade/confidence/provisional
+// thresholds use unrounded values; 1-decimal rounding is
+// display/storage only.
 
 import type { ActivityData } from '../domain/activity';
 import type { EvidenceItem, RepositoryFacts } from '../domain/repository';
@@ -91,7 +100,14 @@ export const SIGNAL_SOURCES: Record<string, string> = {
   issueTemplate: COMMUNITY_SOURCE,
   prTemplate: COMMUNITY_SOURCE,
   ci: CI_SOURCE,
+  stars: REPO_SOURCE,
+  forks: REPO_SOURCE,
 };
+
+/** Signals read from repository metadata (facts) rather than the
+ *  activity samples — their evidence is observed at facts.fetchedAt,
+ *  not activity.fetchedAt. */
+const REPO_METADATA_SIGNALS = new Set(['daysSincePush', 'stars', 'forks']);
 
 function nullSignal(key: string, label: string, detail: string): SignalScore {
   return { key, label, score: null, value: null, detail };
@@ -302,8 +318,12 @@ export function scoreSignals(
 
 export function scoreCategories(signals: SignalScore[]): CategoryScore[] {
   return CATEGORIES.map((def) => {
+    // A signal absent from the list is unknown, exactly like a
+    // null-scored one — never counted as available (finding 16).
     const catSignals = def.signals.map(
-      (key) => signals.find((s) => s.key === key) as SignalScore,
+      (key) =>
+        signals.find((s) => s.key === key) ??
+        nullSignal(key, key, 'Signal was not collected.'),
     );
     const available = catSignals.filter((s) => s.score !== null);
     const score =
@@ -322,28 +342,55 @@ export function scoreCategories(signals: SignalScore[]): CategoryScore[] {
   });
 }
 
-/** Coverage 0–100: weight of scored signals / total signal weight. */
-export function coverageFor(signals: SignalScore[]): number {
+/** Coverage 0–100, UNROUNDED: weight of scored signals / total
+ *  signal weight. A signal missing from the list, or present with
+ *  a null score, is unavailable (finding 16: `undefined !== null`
+ *  previously counted a missing signal as available). Threshold
+ *  decisions use this raw value (model 1.1.0). */
+export function coverageRawFor(signals: SignalScore[]): number {
   let total = 0;
   let available = 0;
   for (const category of CATEGORIES) {
     for (const key of category.signals) {
       const weight = signalWeight(category.key, key);
       total += weight;
-      if (signals.find((s) => s.key === key)?.score !== null) available += weight;
+      const signal = signals.find((s) => s.key === key);
+      if (signal && signal.score !== null) available += weight;
     }
   }
-  return total === 0 ? 0 : round1((100 * available) / total);
+  return total === 0 ? 0 : (100 * available) / total;
 }
 
-/** Weighted score over available categories only, weights
- *  renormalized. Null when no category could be scored. */
-export function overallFor(categories: CategoryScore[]): number | null {
-  const available = categories.filter((c) => c.score !== null);
-  if (available.length === 0) return null;
-  const weighted = available.reduce((sum, c) => sum + (c.score as number) * c.weight, 0);
-  const weightSum = available.reduce((sum, c) => sum + c.weight, 0);
-  return round1(weighted / weightSum);
+/** Coverage rounded to 1 decimal for display/storage. */
+export function coverageFor(signals: SignalScore[]): number {
+  return round1(coverageRawFor(signals));
+}
+
+/** Overall score, UNROUNDED (model 1.1.0): signal-weighted mean
+ *  over available signals only —
+ *  Σ(signal score × signal weight) / Σ(available signal weight).
+ *  Null when no signal could be scored. Grade thresholds use this
+ *  raw value, so an unrounded 89.95 is grade B although the
+ *  displayed score rounds to 90.0. */
+export function overallRawFor(signals: SignalScore[]): number | null {
+  let weighted = 0;
+  let weightSum = 0;
+  for (const category of CATEGORIES) {
+    for (const key of category.signals) {
+      const signal = signals.find((s) => s.key === key);
+      if (!signal || signal.score === null) continue;
+      const weight = signalWeight(category.key, key);
+      weighted += signal.score * weight;
+      weightSum += weight;
+    }
+  }
+  return weightSum === 0 ? null : weighted / weightSum;
+}
+
+/** Overall score rounded to 1 decimal for display/storage. */
+export function overallFor(signals: SignalScore[]): number | null {
+  const raw = overallRawFor(signals);
+  return raw === null ? null : round1(raw);
 }
 
 export function gradeFor(score: number | null): Grade | null {
@@ -356,6 +403,50 @@ export function gradeLabel(grade: Grade | null): string {
   if (grade === null) return 'Not scored';
   const band = GRADE_BANDS.find((b) => b.grade === grade);
   return band?.label ?? '';
+}
+
+/** Evidence limitation for one signal: missing-evidence note plus
+ *  the exact sample-cap bias where a full page was returned
+ *  (finding 19). A full page may be the complete list or the
+ *  first page of a longer one, so the wording says "may". */
+function signalLimitation(signal: SignalScore, activity: ActivityData): string | undefined {
+  const notes: string[] = [];
+  if (signal.score === null) {
+    notes.push('Evidence missing — this signal lowered coverage instead of scoring 0.');
+  }
+  if (signal.key === 'issueClosureRatio' && activity.truncated.issues) {
+    notes.push(
+      'Issue sample is the newest 100 issues/pull requests returned; recent issues are disproportionately still open, so this ratio can understate eventual closure.',
+    );
+  }
+  if (signal.key === 'openIssueAge' && activity.truncated.issues) {
+    notes.push(
+      'Open-issue ages come from the newest 100 issues/pull requests returned; older open issues beyond the sample are not counted.',
+    );
+  }
+  if (signal.key === 'prMergeRatio' && activity.truncated.pulls) {
+    notes.push(
+      'Pull-request sample is the newest 100 returned and the ratio divides by decided pull requests only (merged or closed unmerged; open excluded); recent pull requests are disproportionately undecided.',
+    );
+  }
+  if (signal.key === 'concentration' && activity.truncated.contributors) {
+    notes.push(
+      'Share divides by contributions from the top-100 contributors only; if more contributors exist, the top share is overstated.',
+    );
+  }
+  if (signal.key === 'contributorCount' && activity.truncated.contributors) {
+    notes.push('Contributor sample returned a full page of 100; the repository may have more contributors than counted.');
+  }
+  if (signal.key === 'recentCommits' && activity.truncated.commits) {
+    notes.push('Commit sample returned a full page of 100; commits beyond the sample are not counted.');
+  }
+  if (
+    (signal.key === 'releaseRecency' || signal.key === 'releaseFrequency') &&
+    activity.truncated.releases
+  ) {
+    notes.push('Release sample returned a full page of 20; older releases beyond the sample are not counted.');
+  }
+  return notes.length > 0 ? notes.join(' ') : undefined;
 }
 
 export interface BuildReportOptions {
@@ -376,16 +467,20 @@ export function buildReport(
   const { nowMs, evidence } = options;
   const signals = scoreSignals(facts, activity, nowMs);
   const categories = scoreCategories(signals);
-  const coverage = coverageFor(signals);
+  // Thresholds on unrounded values (model 1.1.0); the report
+  // carries 1-decimal display values.
+  const coverageRaw = coverageRawFor(signals);
+  const coverage = round1(coverageRaw);
   const anyTruncated = Object.values(activity.truncated).some(Boolean);
-  const { confidence, provisional } = confidenceFor(coverage, anyTruncated);
-  const overallScore = provisional ? null : overallFor(categories);
+  const { confidence, provisional } = confidenceFor(coverageRaw, anyTruncated);
+  const overallRaw = provisional ? null : overallRawFor(signals);
+  const overallScore = overallRaw === null ? null : round1(overallRaw);
 
   const signalEvidence: EvidenceItem[] = signals.map((signal) => ({
     key: `signal:${signal.key}`,
     value: signal.value,
     source: SIGNAL_SOURCES[signal.key] ?? 'unknown',
-    observedAt: activity.fetchedAt,
+    observedAt: REPO_METADATA_SIGNALS.has(signal.key) ? facts.fetchedAt : activity.fetchedAt,
     window:
       signal.key === 'recentCommits'
         ? `last ${WINDOWS.recentCommitDays} days`
@@ -394,8 +489,7 @@ export function buildReport(
           : signal.key === 'releaseFrequency'
             ? `last ${WINDOWS.releaseFrequencyDays} days`
             : undefined,
-    limitation:
-      signal.score === null ? 'Evidence missing — this signal lowered coverage instead of scoring 0.' : undefined,
+    limitation: signalLimitation(signal, activity),
   }));
 
   const sampleNotes: string[] = [];
@@ -409,7 +503,9 @@ export function buildReport(
   for (const [endpoint, truncated] of Object.entries(activity.truncated)) {
     if (!truncated) continue;
     const label = truncatedLabels[endpoint] ?? endpoint;
-    sampleNotes.push(`${label} sample capped at its page limit — the sample may not represent the whole repository.`);
+    sampleNotes.push(
+      `${label} sample returned a full page — there may be more beyond it, so the sample may not represent the whole repository.`,
+    );
   }
   const failedEndpoints = Object.keys(activity.errors);
   if (failedEndpoints.length > 0) {
@@ -432,7 +528,7 @@ export function buildReport(
   return {
     repoId: facts.id,
     overallScore,
-    grade: gradeFor(overallScore),
+    grade: gradeFor(overallRaw),
     coverage,
     confidence,
     provisional,

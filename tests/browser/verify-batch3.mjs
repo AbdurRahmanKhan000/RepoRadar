@@ -195,7 +195,13 @@ text = await waitForText(popup, 'No cached score yet');
 check('popup with no cache says open analysis to score', text.includes('No cached score yet — open analysis to score'));
 check('saved repo still shows Saved row', text.includes('Saved ✓'));
 await popup.click('button:has-text("Remove")');
-text = await waitForText(popup, 'Save');
+// 'Save' is a substring of 'Saved ✓', so wait for the Saved row
+// to actually disappear before checking the Save button (race).
+for (let i = 0; i < 100; i++) {
+  text = await popup.evaluate(() => document.body.innerText);
+  if (!text.includes('Saved ✓')) break;
+  await new Promise((r) => setTimeout(r, 100));
+}
 const saveDisabled = await popup.evaluate(() => {
   const btn = [...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Save');
   return btn ? btn.disabled : null;
