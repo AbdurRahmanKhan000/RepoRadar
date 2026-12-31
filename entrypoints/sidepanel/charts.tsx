@@ -183,15 +183,19 @@ export function LanguageDonut({ languages }: { languages: LanguageBreakdown }) {
 export function TrajectoryChart({ trajectory }: { trajectory: TrajectoryResult }) {
   const data = trajectory.weeks.map((w, i) => ({
     week: new Date(w.week * 1000).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }),
-    commits: w.total,
+    commits: w.partial ? null : w.total,
+    partialCommits: w.partial ? w.total : null,
     trend: trajectory.trendLine[i] ?? null,
   }));
-  const total = data.reduce((sum, d) => sum + d.commits, 0);
+  const hasPartial = trajectory.weeks.some((w) => w.partial);
+  const total = trajectory.weeks
+    .filter((w) => !w.partial)
+    .reduce((sum, w) => sum + w.total, 0);
   return (
     <div
       className="activity-chart"
       role="img"
-      aria-label={`Weekly commits over the last ${trajectory.weeksUsed} weeks, ${total} commits in total, with the trend line`}
+      aria-label={`Weekly commits over the last ${trajectory.weeksUsed} complete weeks, ${total} commits in total, with the trend line${hasPartial ? '; the current partial week is shown separately and excluded from the trend' : ''}`}
     >
       <ComposedChart width={320} height={150} data={data} margin={{ top: 4, right: 4, bottom: 0, left: -18 }}>
         <CartesianGrid stroke="var(--chart-grid)" vertical={false} />
@@ -200,11 +204,22 @@ export function TrajectoryChart({ trajectory }: { trajectory: TrajectoryResult }
         <Tooltip
           formatter={(value, name) => [
             `${value} commits`,
-            name === 'trend' ? 'Trend line' : 'Commits',
+            name === 'trend'
+              ? 'Trend line'
+              : name === 'partialCommits'
+                ? 'Current week so far (partial, excluded from trend)'
+                : 'Commits',
           ]}
           labelFormatter={(label) => `Week of ${label}`}
         />
         <Bar dataKey="commits" fill="#58a6ff" radius={[2, 2, 0, 0]} isAnimationActive={false} />
+        <Bar
+          dataKey="partialCommits"
+          fill="#58a6ff"
+          fillOpacity={0.35}
+          radius={[2, 2, 0, 0]}
+          isAnimationActive={false}
+        />
         <Line
           type="linear"
           dataKey="trend"
@@ -215,7 +230,10 @@ export function TrajectoryChart({ trajectory }: { trajectory: TrajectoryResult }
         />
       </ComposedChart>
       <p className="muted small chart-note">
-        {total} commits over {trajectory.weeksUsed} weeks (GitHub commit activity).
+        {total} commits over {trajectory.weeksUsed} complete weeks (GitHub commit activity).
+        {hasPartial
+          ? ' The faded last bar is the current partial week — shown for context, excluded from the trend, momentum and forecast.'
+          : ''}
       </p>
     </div>
   );

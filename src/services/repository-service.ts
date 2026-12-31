@@ -56,8 +56,8 @@ import type { SupplyChainData } from '../supply-chain/types';
  *   - core activity (7 endpoints) runs first, at most
  *     ACTIVITY_CONCURRENCY at once (a parallel burst invites
  *     GitHub's secondary rate limit);
- *   - trajectory (commit_activity, 1 request, sometimes 2 with
- *     the 202 retry) runs only when at least
+ *   - trajectory (commit_activity, 1 request, up to 4 with bounded
+ *     budget-guarded 202 retries) runs only when at least
  *     TRAJECTORY_MIN_REMAINING requests remain afterwards;
  *   - supply chain (root listing + up to 5 manifests = up to 6
  *     GitHub requests) runs only when at least
@@ -318,7 +318,9 @@ export class RepositoryService {
       evidence: overview.evidence,
       stale: overview.stale,
     });
-    const trajectory = analyzeTrajectory(activity.commitActivity, activity.releases, nowMs);
+    const trajectory = analyzeTrajectory(activity.commitActivity, activity.releases, nowMs, {
+      releasesTruncated: activity.truncated.releases,
+    });
     if (deferredTrajectory && activity.commitActivity === null) {
       trajectory.deferred = true;
     }

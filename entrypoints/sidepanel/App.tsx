@@ -916,16 +916,16 @@ function App() {
                   <p>
                     <strong>{classificationLabel(trajectory.classification)}</strong>
                     {' — '}
-                    {slopeWords(trajectory.slope)}
+                    {slopeWords(trajectory.slope, trajectory.classification)}
                   </p>
                   <Suspense fallback={<div className="skeleton skeleton-chart" aria-hidden="true" />}>
                     <TrajectoryChart trajectory={trajectory} />
                   </Suspense>
                   <p className="muted small">
-                    {trajectory.momentum === null
-                      ? 'Momentum could not be measured — there is no earlier activity to compare against.'
-                      : trajectory.momentum === Number.POSITIVE_INFINITY
-                        ? 'Activity restarted after a quiet period.'
+                    {trajectory.restarted
+                      ? 'Activity restarted after a quiet period.'
+                      : trajectory.momentum === null
+                        ? 'Momentum could not be measured — there is no earlier activity to compare against.'
                         : `Recent activity is ${trajectory.momentum}× the previous two months.`}
                   </p>
                   <p className="muted small">
@@ -939,6 +939,9 @@ function App() {
                       ? 'none (no releases in 12 months)'
                       : trajectory.releaseCadence.trend}
                     .
+                    {trajectory.releaseCadence.truncated
+                      ? ' Based on the newest 20 releases — older releases in the last 12 months may be missing, so these counts are minimums.'
+                      : ''}
                   </p>
                 </>
               ) : trajectory.deferred ? (
@@ -948,13 +951,16 @@ function App() {
                 </p>
               ) : trajectory.status === 'insufficient' ? (
                 <p className="muted small">
-                  Not enough weekly data to measure a trend yet — fewer than 12 weeks of commit
-                  activity.
+                  {trajectory.insufficientReason === 'no-activity'
+                    ? `GitHub reports ${trajectory.weeksUsed} complete weeks with no commits — there is no activity trend to measure.`
+                    : trajectory.insufficientReason === 'short-history'
+                      ? `Activity history is too short to measure a trend — commits span only ${trajectory.historySpanWeeks} ${trajectory.historySpanWeeks === 1 ? 'week' : 'weeks'} (${trajectory.activeWeeks} active), so no classification or forecast is claimed yet.`
+                      : `Not enough weekly data to measure a trend yet — only ${trajectory.weeksUsed} complete ${trajectory.weeksUsed === 1 ? 'week' : 'weeks'} of commit activity (12 needed).`}
                 </p>
               ) : (
                 <p className="muted small">
-                  Commit history trend could not be collected — GitHub&apos;s activity stats were
-                  unavailable.
+                  Commit history trend is unknown — GitHub&apos;s activity stats could not be
+                  collected, so no trend is claimed.
                 </p>
               )}
             </section>

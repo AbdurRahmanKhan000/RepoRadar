@@ -77,7 +77,7 @@ await sw.evaluate((fetchedAt) => {
     const base = Math.floor(total / 7);
     const days = [base, base, base, base, base, base, base];
     days[0] += total - base * 7;
-    return { week: weekSecondsAgo(51 - i), total, days };
+    return { week: weekSecondsAgo(52 - i), total, days };
   });
   // Growing: stepped acceleration (20×2, 12×5, 12×12, 8×40) —
   // slope ≈ +0.69, momentum ≈ 1.54 → Growing, forecast ≈ 48.3.

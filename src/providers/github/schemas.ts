@@ -156,7 +156,7 @@ export type GitHubContents = z.infer<typeof GitHubContentsSchema>;
 /** GET /stats/commit_activity: 52 weeks of {total, week (Unix
  *  seconds), days[7]}. A 202 ("still computing") returns {} —
  *  that fails this schema on purpose; the provider catches the
- *  202 and retries once (see provider.ts). */
+ *  202 and retries with bounded backoff (see provider.ts). */
 export const GitHubCommitActivitySchema = z.array(
   z
     .object({

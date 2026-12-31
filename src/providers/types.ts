@@ -122,8 +122,8 @@ export interface RepoProvider {
   // unknown", never a reason to fail the whole report.
 
   /** 52 weeks of commit activity for the trajectory. Data is
-   *  null when GitHub is still computing the stats (202, retried
-   *  once by the provider) — unknown, never zero. */
+   *  null when GitHub is still computing the stats after bounded
+   *  budget-guarded 202 retries — unknown, never zero. */
   getCommitActivity(
     ref: RepoRef,
     options?: ProviderFetchOptions,

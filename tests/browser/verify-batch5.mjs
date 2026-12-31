@@ -52,7 +52,7 @@ const variants = await sw.evaluate((now) => {
   const isoDaysAgo = (days) => new Date(Date.now() - days * 86_400_000).toISOString();
   const weekSecondsAgo = (weeks) => Math.floor((Date.now() - weeks * 7 * 86_400_000) / 1000);
   const stable = Array.from({ length: 52 }, (_, i) => ({
-    week: weekSecondsAgo(51 - i), total: 10, days: [2, 2, 2, 2, 2, 0, 0],
+    week: weekSecondsAgo(52 - i), total: 10, days: [2, 2, 2, 2, 2, 0, 0],
   }));
   const activity = () => {
     const commits = [];

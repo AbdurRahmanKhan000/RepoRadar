@@ -212,6 +212,34 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** Batch 6 — commit-activity 202 ("still computing") retries.
+ *  GitHub computes stats on demand and one retry after 3 s was
+ *  often not enough (owner: arkDrop collected, DevCost-Lens
+ *  unavailable minutes later). Bounded backoff: up to 4 attempts
+ *  total, waiting 2 s / 4 s / 8 s between them — but a retry is
+ *  only spent when the reported budget can afford it: with
+ *  ≤2 requests remaining we stop and report unknown, preserving
+ *  the Batch 3 budget rules. Unknown remaining (no headers)
+ *  still retries, bounded by the attempt cap. Worst case is
+ *  +3 requests over a single attempt, only while GitHub keeps
+ *  answering 202. A commits-sample fallback was rejected: the
+ *  sample is the newest 100 commits in 90 days, so weekly
+ *  buckets from it would be cap-biased and could not honestly
+ *  stand in for 52-week stats. */
+export const COMMIT_ACTIVITY_202_DELAYS_MS = [2_000, 4_000, 8_000] as const;
+export const COMMIT_ACTIVITY_MIN_REMAINING_TO_RETRY = 3;
+
+export function shouldRetryCommitActivity(
+  attempt: number,
+  remaining: number | null | undefined,
+): boolean {
+  if (attempt >= COMMIT_ACTIVITY_202_DELAYS_MS.length) return false;
+  if (remaining !== null && remaining !== undefined) {
+    return remaining >= COMMIT_ACTIVITY_MIN_REMAINING_TO_RETRY;
+  }
+  return true;
+}
+
 export class GitHubProvider implements RepoProvider {
   readonly platform = 'github' as const;
   readonly hosts = ['github.com', 'www.github.com'] as const;
@@ -411,10 +439,12 @@ export class GitHubProvider implements RepoProvider {
     // GitHub computes these stats on demand: the first call often
     // answers 202 with an empty body ("still computing"). The
     // client surfaces that as INVALID_RESPONSE with status 202
-    // (the {} body fails the array schema on purpose). Retry once
-    // after 3 s; if it is still computing, the sample is unknown
-    // (data null) — never zero, never an error for the whole report.
-    for (let attempt = 0; attempt < 2; attempt++) {
+    // (the {} body fails the array schema on purpose). Retry with
+    // bounded backoff while the budget allows (see
+    // shouldRetryCommitActivity); if it is still computing, the
+    // sample is unknown (data null) — never zero, never an error
+    // for the whole report.
+    for (let attempt = 0; ; attempt++) {
       try {
         const res = await this.client.request(
           this.repoPath(ref, '/stats/commit_activity'),
@@ -432,8 +462,8 @@ export class GitHubProvider implements RepoProvider {
         const stillComputing =
           error instanceof ProviderError && error.code === 'INVALID_RESPONSE' && error.status === 202;
         if (!stillComputing) throw error;
-        if (attempt === 0) {
-          await sleep(3000);
+        if (shouldRetryCommitActivity(attempt, error.rateLimit?.remaining)) {
+          await sleep(COMMIT_ACTIVITY_202_DELAYS_MS[attempt] as number);
           continue;
         }
         return {
@@ -445,8 +475,6 @@ export class GitHubProvider implements RepoProvider {
         };
       }
     }
-    // Unreachable: the loop returns or throws on every path.
-    throw new ProviderError('UNKNOWN', 'Commit activity could not be collected.');
   }
 
   async getRootListing(
