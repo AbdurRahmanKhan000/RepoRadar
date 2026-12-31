@@ -269,4 +269,19 @@ describe('SupplyChainService', () => {
     expect(result.depsScanned).toBe(50);
     expect(result.truncated).toBe(true);
   });
+
+  it('rate-limited root listing is a plain budget deferral, not a mystery failure', async () => {
+    const provider = mockProvider([], {});
+    provider.getRootListing = vi.fn(async () => {
+      throw new ProviderError('RATE_LIMITED', 'GitHub API rate limit reached', {
+        status: 403,
+        rateLimit: { limit: 60, remaining: 0, resetAtMs: FIXED_NOW + 3600000, retryAfterMs: null, source: 'test' },
+      });
+    });
+    const result = await makeService(provider, makeFetch()).analyze(ref, FIXED_NOW);
+    expect(result.status).toBe('unknown');
+    expect(result.deferred).toBe(true);
+    expect(result.error?.message).toContain('deferred to save GitHub budget');
+    expect(result.rateLimit?.remaining).toBe(0);
+  });
 });

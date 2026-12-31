@@ -83,7 +83,7 @@ describe('compare table', () => {
     expect(closure.best[0]).toBe(true);
   });
 
-  it('marks ties as best in every tied column and never lets a null win', () => {
+  it('marks no winner on an all-tied row and never lets a null win (Batch 10)', () => {
     const a = tinyRepo();
     const entries = [
       makeEntry(a.facts, a.activity, 'test', 'tiny-a'),
@@ -92,7 +92,8 @@ describe('compare table', () => {
     const rows = buildCompareRows(entries);
     const overall = rows.find((r) => r.key === 'overall') as (typeof rows)[number];
     expect(overall.values).toEqual([33, 33]);
-    expect(overall.best).toEqual([true, true]);
+    // All tied: no real winner, so nothing is marked Best.
+    expect(overall.best).toEqual([false, false]);
     // Tiny repo has no issues in the sample: closure is null in
     // both columns, so neither is best.
     const closure = rows.find((r) => r.key === 'issueClosure') as (typeof rows)[number];

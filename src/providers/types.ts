@@ -20,6 +20,7 @@ import type {
   ReleaseSample,
 } from '../domain/activity';
 import type {
+  EvidenceItem,
   LanguageBreakdown,
   RateLimitInfo,
   RepoRef,
@@ -48,6 +49,23 @@ export interface ProviderFetchResult<T> {
   /** Batch 9 diagnostics for endpoints with non-data outcomes
    *  (commit-activity stats): final HTTP status + attempts. */
   diagnostics?: { status: number | null; attempts: number };
+}
+
+/** Thrown by a provider when the API answers 304 Not Modified
+ *  to a conditional request. Lives in the provider contract
+ *  (Batch 10) so the service never imports GitHub internals. */
+export class NotModifiedError extends Error {
+  readonly rateLimit: RateLimitInfo;
+  readonly etag: string | null;
+  readonly fetchedAt: string;
+
+  constructor(rateLimit: RateLimitInfo, etag: string | null, fetchedAt: string) {
+    super('Not modified');
+    this.name = 'NotModifiedError';
+    this.rateLimit = rateLimit;
+    this.etag = etag;
+    this.fetchedAt = fetchedAt;
+  }
 }
 
 export interface RepoProvider {
@@ -150,5 +168,11 @@ export interface RepoProvider {
     path: string,
     options?: ProviderFetchOptions,
   ): Promise<ProviderFetchResult<string>>;
+
+  /** Evidence items for the repository facts, with this
+   *  provider's endpoint sources and limitations (Batch 10:
+   *  behind the interface, so the service imports no platform
+   *  module). */
+  evidenceFor(facts: RepositoryFacts): EvidenceItem[];
 }
 

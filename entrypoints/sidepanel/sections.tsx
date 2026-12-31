@@ -366,7 +366,15 @@ export function SupplyChainSection({
                 Manifests: {supplyChain.manifests.map((m) => m.path).join(', ')}
                 {supplyChain.hasLockfile
                   ? ` · lockfile present${supplyChain.lockfiles?.length ? ` (${supplyChain.lockfiles.join(', ')})` : ''}`
-                  : ' · no lockfile'}
+                  : supplyChain.manifests.some((m) =>
+                        ['npm', 'cargo', 'go', 'rubygems'].includes(m.ecosystem),
+                      )
+                    ? ' · no lockfile (−5 risk score: installed versions are unpinned)'
+                    : // requirements.txt has no standard lockfile, so
+                      // its absence is not deducted (Batch 10
+                      // calibration: arkBrowse Low 100 was correct,
+                      // the bare "no lockfile" wording was not).
+                      ' · no lockfile (none standard for this ecosystem; no deduction)'}
                 {supplyChain.truncated ? ' · dependency list capped at 50' : ''}
               </p>
             )}
@@ -415,7 +423,9 @@ export function SupplyChainSection({
               </p>
             )}
             <p className="muted small">
-              Sources: OSV vulnerability database + deps.dev + repository root listing · observed{' '}
+              Sources: OSV vulnerability database + deps.dev + repository root listing
+              {supplyChain.modelVersion ? ` · risk model ${supplyChain.modelVersion}` : ''} ·
+              observed{' '}
               {formatDateTimeFull(supplyChain.fetchedAt)}
             </p>
           </>

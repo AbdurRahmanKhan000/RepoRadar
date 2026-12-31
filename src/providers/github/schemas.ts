@@ -60,7 +60,6 @@ export type GitHubRepository = z.infer<typeof GitHubRepositorySchema>;
 /** Languages endpoint: { "TypeScript": 12345, "JavaScript": 678 } */
 export const GitHubLanguagesSchema = z.record(nonEmpty, z.number().finite().nonnegative());
 
-export type GitHubLanguages = z.infer<typeof GitHubLanguagesSchema>;
 
 // --- Activity endpoints (Build 3). Each schema validates only the
 // fields RepoRadar uses; .passthrough() tolerates the rest. Nullable

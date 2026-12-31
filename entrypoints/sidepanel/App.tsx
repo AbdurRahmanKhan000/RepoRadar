@@ -38,6 +38,7 @@ import {
   SavedReposStore,
   type SavedRepoEntry,
 } from '../../src/storage/saved-repos';
+import { chromeLocalStore } from '../../src/storage/chrome-store';
 import { EvidenceDrawer } from './EvidenceDrawer';
 import {
   ActivitySection,
@@ -66,11 +67,6 @@ type CompareViewState =
   | { status: 'loading' }
   | { status: 'ready'; entries: CompareEntry[] }
   | { status: 'error'; message: string };
-
-const chromeLocalStore = {
-  get: (key: string) => browser.storage.local.get(key) as Promise<Record<string, unknown>>,
-  set: (items: Record<string, unknown>) => browser.storage.local.set(items),
-};
 
 function errorGuidance(error: ProviderErrorData): string {
   switch (error.code) {

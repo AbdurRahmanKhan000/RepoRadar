@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.3.1 — Correctness, speed and honesty — 2026-12-31
+
+A senior-engineer audit found 45 confirmed bugs in 0.3.0; this
+release fixes them in ten small, separately verified batches.
+Score model 1.1.0, verdict model 1.2.0, supply-chain model 1.1.0.
+
+- **Rate-limit honesty**: exact reset time with countdown, cached
+  report instead of a blank panel, honest retry states, secondary
+  limits classified correctly, no retrying exhausted limits.
+- **Cache safety**: failed analyses are never cached, stale good
+  data survives failures and force-refresh, 304 refreshes
+  freshness, case-insensitive keys, malformed entries rejected.
+- **Request economy**: popup is cache-only (zero network),
+  budget-aware stages, root listing instead of recursive tree,
+  15s timeouts.
+- **Scoring math (model 1.1.0)**: overall weighted by available
+  signal weight, thresholds on unrounded values, exact evidence
+  sources and denominators.
+- **Verdict**: the 74.9 "Use it" gap is closed; archived/critical
+  hard warnings show even when provisional; unknown axes withhold
+  "Use it" with the reason stated.
+- **Trajectory**: partial current week excluded, young repos get
+  an honest short-history state instead of a forecast, no
+  Infinity momentum, stats retries capped and decoupled, a
+  "still computing" result is no longer cached as success.
+- **Supply chain**: only exact-pinned runtime criticals drive
+  "Stay away"; version ranges are "Possible", dev dependencies
+  are separated, non-registry specs are never fake versions,
+  duplicates and CVE/GHSA aliases deduped, failed manifests are
+  partial/unknown never clean, all common lockfiles recognised,
+  abandonment over 24 calendar months with checked denominators,
+  CVSS edge cases fixed, rate-limited checks say "deferred to
+  save GitHub budget" plainly.
+- **Repo details**: real watchers (subscribers), language shares
+  sum to exactly 100.0, CI needs a workflow file, per-file
+  community checks, canonical identity, empty/disabled/template
+  handling, author vs committer separated.
+- **Performance**: progressive rendering — cached report first,
+  core score next, trajectory and supply chain concurrently —
+  with per-stage timings in the evidence section. Panel split
+  into sections, message contract unified, shared formatters.
+- **Hardening**: Markdown export escaping, compare "Best" rules,
+  saved-entry validation, provider/service refactor, dead code
+  removed.
+
+
 ## 0.3.0 — "Trust" release — 2026-11-15
 
 Three new features, one principle: the 0–100 health score (model

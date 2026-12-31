@@ -21,10 +21,6 @@ export function repoRefId(ref: RepoRef): string {
   return `${ref.platform.toLowerCase()}:${ref.owner.toLowerCase()}/${ref.repo.toLowerCase()}`;
 }
 
-export function repoRefUrl(ref: RepoRef): string {
-  return `https://${ref.host}/${ref.owner}/${ref.repo}`;
-}
-
 export interface RepositoryFacts {
   id: string;
   platform: Platform;

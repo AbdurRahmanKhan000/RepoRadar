@@ -91,5 +91,5 @@
   <rect x="32" y="900" width="576" height="96" rx="12" fill="#131a3a" stroke="#24304f" stroke-width="1.5"/>
   <text x="56" y="934" font-size="16" font-weight="700" fill="#ffffff">Supply chain</text>
   <text x="56" y="962" font-size="15" fill="#ffffff">Risk: <tspan font-weight="700" fill="#56d364">Low</tspan> · 100 / 100</text>
-  <text x="56" y="984" font-size="13" fill="#8b93b8">12 dependencies scanned · 0 vulnerabilities · 0 abandoned</text>
+  <text x="56" y="984" font-size="13" fill="#8b93b8">12 scanned · 12 checked · 0 vulnerabilities · 0 abandoned</text>
 </svg>

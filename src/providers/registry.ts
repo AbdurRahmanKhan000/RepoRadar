@@ -10,10 +10,6 @@ import type { RepoProvider } from './types';
 
 const providers: RepoProvider[] = [new GitHubProvider()];
 
-export function listProviders(): RepoProvider[] {
-  return [...providers];
-}
-
 export function getProviderForHost(hostname: string): RepoProvider {
   const host = hostname.toLowerCase();
   const provider = providers.find((p) => (p.hosts as readonly string[]).includes(host));

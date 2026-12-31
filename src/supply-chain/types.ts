@@ -177,6 +177,14 @@ export interface SupplyChainData {
   lockfiles?: string[];
   /** Manifest paths that could not be fetched or parsed. */
   failedManifests?: string[];
+  /** Supply-chain risk model version that produced riskScore
+   *  (Batch 10: surfaced like the score/verdict model versions
+   *  instead of defined-and-unused). Absent on older cache. */
+  modelVersion?: string;
+  /** Why parts of the check degraded (manifest fetch/parse
+   *  failure, deps.dev lookup failures) — recorded, never
+   *  swallowed silently (Batch 10). */
+  diagnostics?: string[];
   /** True when the 50-dependency cap was hit (more exist). */
   truncated: boolean;
   /** The failure that made this result unknown, if any. */

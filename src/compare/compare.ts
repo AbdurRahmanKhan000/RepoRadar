@@ -31,8 +31,9 @@ export interface CompareRow {
   label: string;
   /** Values in the same order as the entries passed in. */
   values: CompareValue[];
-  /** Best value per column; false when the value is null or not
-   *  the best in its row. A tie marks every tied column best. */
+  /** Best value per column; false when the value is null, not
+   *  the best in its row, or the row has no real winner (single
+   *  entry/value, all tied, or a contributor cap tie). */
   best: boolean[];
   /** How the value is displayed ('number' | 'percent' | 'days' |
    *  'text'). */
@@ -77,11 +78,32 @@ function rankFor(rowKey: string, value: CompareValue): number | null {
 
 /** Best flags for one row. `lowerIsBetter` is true only for
  *  "days since push". Ties all win. */
-function bestFlags(rowKey: string, values: CompareValue[], lowerIsBetter: boolean): boolean[] {
+function bestFlags(
+  rowKey: string,
+  values: CompareValue[],
+  lowerIsBetter: boolean,
+  entries: CompareEntry[],
+): boolean[] {
+  // Batch 10: "Best" needs a real contest. A single entry, a
+  // single available value, or an all-tied row has no winner —
+  // marking one would invent a distinction the data does not
+  // make. Contributor counts tied at the 100-sample cap are
+  // likewise unresolved: both are "100 or more", so neither
+  // wins until the true counts are known.
+  const none = values.map(() => false);
+  if (entries.length < 2) return none;
   const ranks = values.map((v) => rankFor(rowKey, v));
   const available = ranks.filter((r): r is number => r !== null);
-  if (available.length === 0) return values.map(() => false);
+  if (available.length < 2) return none;
   const bestRank = lowerIsBetter ? Math.min(...available) : Math.max(...available);
+  if (available.every((r) => r === bestRank)) return none;
+  if (rowKey === 'contributors') {
+    const tiedAtCap = ranks.some(
+      (r, i) => r === bestRank && entries[i]?.activity.truncated.contributors,
+    );
+    const tiedCount = ranks.filter((r) => r === bestRank).length;
+    if (tiedAtCap && tiedCount > 1) return none;
+  }
   return ranks.map((r) => r !== null && r === bestRank);
 }
 
@@ -125,7 +147,7 @@ export function buildCompareRows(entries: CompareEntry[]): CompareRow[] {
       key: spec.key,
       label: spec.label,
       values,
-      best: bestFlags(spec.key, values, spec.lowerIsBetter ?? false),
+      best: bestFlags(spec.key, values, spec.lowerIsBetter ?? false, entries),
       kind: spec.kind,
     };
   });

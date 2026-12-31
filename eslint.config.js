@@ -14,6 +14,10 @@ export default tseslint.config(
     },
     rules: {
       'no-console': ['warn', { allow: ['warn', 'error'] }],
+      // Batch 10: no `any` escapes (audit found none; keep it so).
+      // eslint-plugin-react-hooks is not installed; adding a
+      // dependency for it is deferred rather than churned here.
+      '@typescript-eslint/no-explicit-any': 'error',
     },
   },
 );

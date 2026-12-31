@@ -90,23 +90,11 @@ export const CATEGORIES: readonly CategoryDef[] = [
   },
 ];
 
-/** Total signal weight (= 1.0 by construction). */
-export const TOTAL_SIGNAL_WEIGHT = CATEGORIES.reduce(
-  (sum, c) => sum + c.weight,
-  0,
-);
-
 /** Weight of one signal = its category weight / signals in category. */
 export function signalWeight(categoryKey: CategoryKey, signalKey: string): number {
   const category = CATEGORIES.find((c) => c.key === categoryKey);
   if (!category || !category.signals.includes(signalKey)) return 0;
   return category.weight / category.signals.length;
-}
-
-export function categoryDef(key: CategoryKey): CategoryDef {
-  const def = CATEGORIES.find((c) => c.key === key);
-  if (!def) throw new Error(`Unknown scoring category: ${key}`);
-  return def;
 }
 
 /** Grade bands (spec §6.1, brief). Labels are about observable
@@ -137,15 +125,3 @@ export const WINDOWS = {
   releaseFrequencyDays: 365,
 } as const;
 
-/** Sample limits per endpoint (1 page each). A page returning
- *  exactly its limit is recorded as possibly truncated: it may be
- *  the complete list or the first page of a longer one — without
- *  Link headers (Batch 8) the two cannot be told apart, so the
- *  evidence wording says "may", never "is". */
-export const SAMPLE_LIMITS = {
-  contributors: 100,
-  commits: 100,
-  releases: 20,
-  issues: 100,
-  pulls: 100,
-} as const;

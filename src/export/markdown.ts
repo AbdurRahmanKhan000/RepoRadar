@@ -10,6 +10,37 @@ import type { ActivityData } from '../domain/activity';
 import type { RepositoryReport } from '../domain/report';
 import { formatLanguagePercent, type OverviewResult } from '../domain/repository';
 import { buildCompareRows, type CompareEntry } from '../compare/compare';
+import { formatCompareValue } from '../shared/format';
+
+// Batch 10: repository-controlled text (names, descriptions,
+// evidence values) must not break the export's structure. Pipes
+// would split table cells, newlines would split rows/lists, and
+// brackets/backticks would forge links or code spans. Every
+// interpolated string goes through mdText; table cells also
+// escape pipes (mdText already does).
+export function mdText(value: string): string {
+  return value
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\\/g, '\\\\')
+    .replace(/\|/g, '\\|')
+    .replace(/([[\]`])/g, '\\$1')
+    .trim();
+}
+
+/** Link target: only http(s) URLs are linked, with characters
+ *  that would end the destination percent-encoded. Anything
+ *  else renders as plain text, never a forged link. */
+function mdLink(label: string, url: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return mdText(label);
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return mdText(label);
+  const target = parsed.href.replace(/\(/g, '%28').replace(/\)/g, '%29').replace(/\s/g, '%20');
+  return `[${mdText(label)}](${target})`;
+}
 
 function confidenceText(confidence: RepositoryReport['confidence']): string {
   return confidence === 'high' ? 'High' : confidence === 'medium' ? 'Medium' : 'Low';
@@ -27,17 +58,17 @@ function observationsSection(report: RepositoryReport): string {
   const lines: string[] = [];
   if (report.observations.good.length > 0) {
     lines.push('### Good signs', '');
-    for (const item of report.observations.good) lines.push(`- ${item}`);
+    for (const item of report.observations.good) lines.push(`- ${mdText(item)}`);
     lines.push('');
   }
   if (report.observations.caution.length > 0) {
     lines.push('### Possible concerns', '');
-    for (const item of report.observations.caution) lines.push(`- ${item}`);
+    for (const item of report.observations.caution) lines.push(`- ${mdText(item)}`);
     lines.push('');
   }
   if (report.observations.unknown.length > 0) {
     lines.push('### Could not be concluded', '');
-    for (const item of report.observations.unknown) lines.push(`- ${item}`);
+    for (const item of report.observations.unknown) lines.push(`- ${mdText(item)}`);
     lines.push('');
   }
   return lines.join('\n');
@@ -50,10 +81,10 @@ export function reportToMarkdown(
 ): string {
   const facts = overview.facts;
   const lines: string[] = [
-    `# RepoRadar report: ${facts.fullName}`,
+    `# RepoRadar report: ${mdText(facts.fullName)}`,
     '',
-    `Repository: [${facts.fullName}](${facts.htmlUrl})`,
-    facts.description ? `Description: ${facts.description}` : 'Description: none',
+    `Repository: ${mdLink(facts.fullName, facts.htmlUrl)}`,
+    facts.description ? `Description: ${mdText(facts.description)}` : 'Description: none',
     '',
     '## Health score',
     '',
@@ -71,26 +102,28 @@ export function reportToMarkdown(
   ];
   for (const category of report.categories) {
     const score = category.score === null ? 'Not enough data' : `${category.score} / 100`;
-    lines.push(`| ${category.label} | ${score} | ${category.status} |`);
+    lines.push(`| ${mdText(category.label)} | ${score} | ${mdText(category.status)} |`);
   }
   lines.push('', observationsSection(report));
   if (report.sampleNotes.length > 0) {
     lines.push('## Sampling notes', '');
-    for (const note of report.sampleNotes) lines.push(`- ${note}`);
+    for (const note of report.sampleNotes) lines.push(`- ${mdText(note)}`);
     lines.push('');
   }
   lines.push('## Key evidence', '');
   for (const item of report.evidence) {
-    const value = item.value === null ? 'unknown' : String(item.value);
-    const limitation = item.limitation ? ` — limitation: ${item.limitation}` : '';
-    const window = item.window ? ` (window: ${item.window})` : '';
-    lines.push(`- **${item.key}**: ${value} — source: ${item.source}, observed ${item.observedAt}${window}${limitation}`);
+    const value = item.value === null ? 'unknown' : mdText(String(item.value));
+    const limitation = item.limitation ? ` — limitation: ${mdText(item.limitation)}` : '';
+    const window = item.window ? ` (window: ${mdText(item.window)})` : '';
+    lines.push(
+      `- **${mdText(item.key)}**: ${value} — source: ${mdText(item.source)}, observed ${mdText(item.observedAt)}${window}${limitation}`,
+    );
   }
   lines.push('');
   if (overview.languages && overview.languages.entries.length > 0) {
     lines.push('## Languages', '');
     for (const entry of overview.languages.entries) {
-      lines.push(`- ${entry.name}: ${formatLanguagePercent(entry)}`);
+      lines.push(`- ${mdText(entry.name)}: ${formatLanguagePercent(entry)}`);
     }
     lines.push('');
   }
@@ -103,7 +136,7 @@ export function reportToMarkdown(
     `- Watchers: ${facts.watchers === null ? 'unknown' : facts.watchers}`,
     `- Open issues (includes open pull requests): ${facts.openIssuesCount}`,
     `- Contributors (sample): ${contributors}`,
-    `- Last push: ${facts.pushedAt ?? 'unknown'}`,
+    `- Last push: ${facts.pushedAt ? mdText(facts.pushedAt) : 'unknown'}`,
     '',
     '## Limitations',
     '',
@@ -118,12 +151,6 @@ export function reportToMarkdown(
   return lines.join('\n');
 }
 
-function formatCompareValue(rowKey: string, value: number | string | null): string {
-  if (value === null) return '—';
-  if (rowKey === 'coverage' || rowKey === 'issueClosure') return `${value}%`;
-  return String(value);
-}
-
 export function compareToMarkdown(entries: CompareEntry[]): string {
   const rows = buildCompareRows(entries);
   const generatedAt = entries[0]?.report.generatedAt ?? new Date().toISOString();
@@ -131,26 +158,26 @@ export function compareToMarkdown(entries: CompareEntry[]): string {
   const lines: string[] = [
     '# RepoRadar comparison',
     '',
-    `Compared: ${entries.map((e) => e.overview.facts.fullName).join(', ')}`,
+    `Compared: ${entries.map((e) => mdText(e.overview.facts.fullName)).join(', ')}`,
     `Score model: ${modelVersion}`,
     `Generated: ${generatedAt}`,
     '',
-    '| Metric | ' + entries.map((e) => e.overview.facts.fullName).join(' | ') + ' |',
+    '| Metric | ' + entries.map((e) => mdText(e.overview.facts.fullName)).join(' | ') + ' |',
     '| --- |' + entries.map(() => ' --- |').join(''),
   ];
   for (const row of rows) {
     const cells = row.values.map((value, i) => {
-      const text = formatCompareValue(row.key, value);
+      const text = mdText(formatCompareValue(row.key, value));
       return row.best[i] ? `${text} ★ Best` : text;
     });
-    lines.push(`| ${row.label} | ${cells.join(' | ')} |`);
+    lines.push(`| ${mdText(row.label)} | ${cells.join(' | ')} |`);
   }
   lines.push(
     '',
     '## How to read this',
     '',
     '- Every column uses the same metric definitions, so the numbers are directly comparable.',
-    '- "★ Best" marks the best value in a row; a missing value ("—") can never be best.',
+    '- "★ Best" marks the best value in a row when the row has a real winner; a missing value ("—") can never be best, and tied or single-entry rows mark nothing.',
     '- A score is an evidence-based heuristic, not proof of code quality, security, or safety.',
     '- Coverage and confidence travel with each score — a higher score on thinner evidence is not automatically the better repository.',
     '',
@@ -163,7 +190,7 @@ export function compareToMarkdown(entries: CompareEntry[]): string {
         ? 'Not enough data'
         : `${entry.report.overallScore} / 100 (grade ${entry.report.grade ?? '—'})`;
     lines.push(
-      `- ${entry.overview.facts.fullName}: ${score}, coverage ${entry.report.coverage}%, confidence ${confidenceText(entry.report.confidence)}`,
+      `- ${mdText(entry.overview.facts.fullName)}: ${score}, coverage ${entry.report.coverage}%, confidence ${confidenceText(entry.report.confidence)}`,
     );
   }
   lines.push('', `Generated by RepoRadar, score model ${modelVersion}, ${generatedAt}.`, '');

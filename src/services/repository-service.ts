@@ -40,10 +40,8 @@ import {
   type RepoRef,
   type RepositoryFacts,
 } from '../domain/repository';
-import { NotModifiedError } from '../providers/github/client';
-import { repositoryEvidence } from '../providers/github/provider';
 import { getProviderForRef } from '../providers/registry';
-import type { ProviderFetchResult } from '../providers/types';
+import { NotModifiedError, type ProviderFetchResult } from '../providers/types';
 import {
   ACTIVITY_TTL_MS,
   CORE_TTL_MS,
@@ -956,7 +954,7 @@ export class RepositoryService {
       rateLimit: RateLimitInfo | null;
     },
   ): OverviewResult {
-    const evidence: EvidenceItem[] = repositoryEvidence(facts);
+    const evidence: EvidenceItem[] = getProviderForRef(ref).evidenceFor(facts);
     if (languages) {
       evidence.push({
         key: 'languages',

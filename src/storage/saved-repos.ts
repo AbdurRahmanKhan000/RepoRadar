@@ -8,6 +8,8 @@
 // Storage is behind a KeyValueStore interface so unit tests use an
 // in-memory store and the panel passes chrome.storage.local.
 
+import { z } from 'zod';
+
 import type { Confidence, Grade } from '../domain/report';
 
 export const SAVED_REPOS_STORAGE_KEY = 'reporadar:savedRepos';
@@ -39,20 +41,49 @@ export type AddSavedResult =
   | { ok: true; added: boolean }
   | { ok: false; reason: 'cap' };
 
-function isSavedRepoEntry(value: unknown): value is SavedRepoEntry {
-  if (!value || typeof value !== 'object') return false;
-  const v = value as Record<string, unknown>;
-  return (
-    typeof v.repoId === 'string' &&
-    typeof v.owner === 'string' &&
-    typeof v.repo === 'string' &&
-    (v.overallScore === null || typeof v.overallScore === 'number') &&
-    (v.grade === null || typeof v.grade === 'string') &&
-    typeof v.coverage === 'number' &&
-    typeof v.confidence === 'string' &&
-    typeof v.fetchedAt === 'string' &&
-    typeof v.savedAt === 'string'
+// Batch 10: saved entries are untrusted storage. Every field is
+// validated with Zod before use — an out-of-range score, an
+// arbitrary grade/confidence string, or an unparseable date must
+// never render as fact. Repairs are limited to identity
+// normalisation (trim, lowercase repoId, derive repoId from
+// owner/repo when it disagrees); anything else invalid drops
+// the entry.
+const isoDate = z
+  .string()
+  .refine((v) => Number.isFinite(Date.parse(v)), 'unparseable date');
+const namePart = z
+  .string()
+  .trim()
+  .min(1)
+  .max(100)
+  .refine(
+    (v) => ![...v].some((c) => c.charCodeAt(0) < 32 || /[\s/\\]/.test(c)),
+    'invalid name',
   );
+
+const savedRepoEntrySchema = z.object({
+  repoId: z.string().trim().min(1).max(220),
+  owner: namePart,
+  repo: namePart,
+  overallScore: z.number().finite().min(0).max(100).nullable(),
+  grade: z.enum(['A', 'B', 'C', 'D', 'F']).nullable(),
+  coverage: z.number().finite().min(0).max(100),
+  confidence: z.enum(['high', 'medium', 'low']),
+  fetchedAt: isoDate,
+  savedAt: isoDate,
+});
+
+/** Validate + repair one untrusted saved entry; null when the
+ *  entry cannot be trusted. Exported for tests. */
+export function sanitizeSavedRepoEntry(value: unknown): SavedRepoEntry | null {
+  const parsed = savedRepoEntrySchema.safeParse(value);
+  if (!parsed.success) return null;
+  const entry = parsed.data;
+  // Identity repair: repoId must agree with owner/repo
+  // (case-insensitively); when it does not, owner/repo win.
+  const platform = entry.repoId.split(':')[0]?.toLowerCase() || 'github';
+  const repoId = `${platform}:${entry.owner.toLowerCase()}/${entry.repo.toLowerCase()}`;
+  return { ...entry, repoId };
 }
 
 export class SavedReposStore {
@@ -66,19 +97,24 @@ export class SavedReposStore {
     const result = await this.store.get(SAVED_REPOS_STORAGE_KEY);
     const raw = result[SAVED_REPOS_STORAGE_KEY];
     if (!Array.isArray(raw)) return [];
-    // Identity is case-insensitive (Batch 8): normalise repoId
-    // to lowercase and dedupe case-variant duplicates, keeping
-    // the most recently saved snapshot. (Full saved-entry
-    // validation/dedupe hardening remains Batch 10.)
+    // Identity is case-insensitive (Batch 8) and every entry is
+    // Zod-validated (Batch 10): dedupe case-variant duplicates,
+    // keeping the most recently saved snapshot.
     const byId = new Map<string, SavedRepoEntry>();
-    for (const entry of raw.filter(isSavedRepoEntry)) {
-      const normalized = { ...entry, repoId: entry.repoId.toLowerCase() };
+    for (const rawEntry of raw) {
+      const normalized = sanitizeSavedRepoEntry(rawEntry);
+      if (!normalized) continue;
       const existing = byId.get(normalized.repoId);
       if (!existing || Date.parse(normalized.savedAt) >= Date.parse(existing.savedAt)) {
         byId.set(normalized.repoId, normalized);
       }
     }
-    return [...byId.values()];
+    // A hand-edited store can exceed the cap; keep the most
+    // recently saved MAX_SAVED_REPOS entries.
+    return [...byId.values()]
+      .sort((a, b) => Date.parse(b.savedAt) - Date.parse(a.savedAt))
+      .slice(0, MAX_SAVED_REPOS)
+      .sort((a, b) => Date.parse(a.savedAt) - Date.parse(b.savedAt));
   }
 
   async save(entries: SavedRepoEntry[]): Promise<void> {
@@ -96,8 +132,9 @@ export class SavedReposStore {
    *  exceed MAX_SAVED_REPOS; refreshing an existing entry is
    *  always allowed. */
   async add(entry: SavedRepoEntry): Promise<AddSavedResult> {
+    const normalized = sanitizeSavedRepoEntry(entry);
+    if (!normalized) throw new TypeError('Invalid saved-repo entry');
     const entries = await this.load();
-    const normalized = { ...entry, repoId: entry.repoId.toLowerCase() };
     const index = entries.findIndex((e) => e.repoId === normalized.repoId);
     if (index >= 0) {
       entries[index] = normalized;

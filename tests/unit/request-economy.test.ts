@@ -37,6 +37,7 @@ const fakeProvider = vi.hoisted(() => ({
   getCommitActivity: vi.fn(),
   getRootListing: vi.fn(),
   getFileContent: vi.fn(),
+  evidenceFor: () => [],
 }));
 
 vi.mock('../../src/providers/registry', () => ({
@@ -238,6 +239,7 @@ describe('finding 12 — root-listing manifest discovery', () => {
         fetchedAt,
       })),
       getFileContent: vi.fn(),
+  evidenceFor: () => [],
     };
     const service = new SupplyChainService(provider as never);
     const data = await service.analyze(ref, FIXED_NOW);

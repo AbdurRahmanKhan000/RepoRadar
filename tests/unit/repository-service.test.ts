@@ -15,6 +15,16 @@ const fakeProvider = vi.hoisted(() => ({
   parseRepoFromUrl: () => ref,
   getRepository: vi.fn(),
   getLanguages: vi.fn(),
+  // Batch 10: evidence comes through the provider interface.
+  evidenceFor: (facts: { openIssuesCount: number; fetchedAt: string }) => [
+    {
+      key: 'openIssuesCount',
+      value: facts.openIssuesCount,
+      source: 'GET /repos/{owner}/{repo}',
+      observedAt: facts.fetchedAt,
+      limitation: 'GitHub counts open issues and open pull requests together in this field.',
+    },
+  ],
 }));
 
 vi.mock('../../src/providers/registry', () => ({

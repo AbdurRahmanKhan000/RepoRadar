@@ -559,7 +559,14 @@
 
 /* Charts */
 .activity-chart {
-  overflow-x: auto;
+  overflow: hidden;
+  width: 100%;
+  min-width: 0;
+}
+
+.activity-chart .recharts-wrapper,
+.activity-chart .recharts-surface {
+  max-width: 100%;
 }
 
 .chart-note {

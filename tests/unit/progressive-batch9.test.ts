@@ -160,6 +160,7 @@ const fakeProvider = vi.hoisted(() => ({
   getCommitActivity: vi.fn(),
   getRootListing: vi.fn(),
   getFileContent: vi.fn(),
+  evidenceFor: () => [],
 }));
 vi.mock('../../src/providers/registry', () => ({
   getProviderForHost: () => fakeProvider,

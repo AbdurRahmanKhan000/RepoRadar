@@ -17,15 +17,9 @@ import {
   isMessageOfType,
   type LastRepoRecord,
 } from '../../src/messaging/messages';
+import { chromeLocalStore } from '../../src/storage/chrome-store';
 import { confidenceLabel, formatDateTimeFull } from '../../src/shared/format';
 import './App.css';
-
-/** chrome.storage.local behind the KeyValueStore interface the
- *  SavedReposStore expects. */
-const chromeLocalStore = {
-  get: (key: string) => browser.storage.local.get(key) as Promise<Record<string, unknown>>,
-  set: (items: Record<string, unknown>) => browser.storage.local.set(items),
-};
 
 type ScoreState =
   | { status: 'idle' }

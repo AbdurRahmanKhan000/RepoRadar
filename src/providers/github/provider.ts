@@ -55,7 +55,6 @@ import {
 } from './schemas';
 
 export const GITHUB_REPO_SOURCE = 'GET /repos/{owner}/{repo}';
-export const GITHUB_LANGUAGES_SOURCE = 'GET /repos/{owner}/{repo}/languages';
 
 export function normalizeRepository(api: GitHubRepository, ref: RepoRef, fetchedAt: string): RepositoryFacts {
   // Canonical identity comes from the API's full_name, never the
@@ -383,28 +382,45 @@ export class GitHubProvider implements RepoProvider {
     return `/repos/${encodeURIComponent(ref.owner)}/${encodeURIComponent(ref.repo)}${suffix}`;
   }
 
-  async getContributors(
+  evidenceFor(facts: RepositoryFacts): EvidenceItem[] {
+    return repositoryEvidence(facts);
+  }
+
+  /** Shared list-endpoint plumbing (Batch 10): one bounded page,
+   *  Link-header truncation truth, empty-repository answers as
+   *  an honest empty sample. Behaviour identical to the five
+   *  hand-written copies this replaced. */
+  private async fetchList<Raw, Sample>(
     ref: RepoRef,
-    options: ProviderFetchOptions = {},
-  ): Promise<ProviderFetchResult<ContributorSample[]>> {
+    suffix: string,
+    schema: import('zod').ZodType<Raw>,
+    options: ProviderFetchOptions,
+    limit: number,
+    normalize: (raw: Raw) => Sample[],
+    rawLength: (raw: Raw) => number,
+  ): Promise<ProviderFetchResult<Sample[]>> {
     try {
-      const res = await this.client.request(
-        this.repoPath(ref, '/contributors?per_page=100'),
-        GitHubContributorsSchema,
-        options,
-      );
+      const res = await this.client.request(this.repoPath(ref, suffix), schema, options);
+      const raw = res.data;
       return {
-        data: normalizeContributors(res.data),
+        data: normalize(raw),
         etag: res.etag,
         rateLimit: res.rateLimit,
         notModified: false,
         fetchedAt: res.fetchedAt,
-        truncated: truncatedFor(res.hasNextPage, res.data.length, 100),
+        truncated: truncatedFor(res.hasNextPage, rawLength(raw), limit),
       };
     } catch (error) {
       if (isEmptyRepositoryError(error)) return emptyResult(error, []);
       throw error;
     }
+  }
+
+  async getContributors(
+    ref: RepoRef,
+    options: ProviderFetchOptions = {},
+  ): Promise<ProviderFetchResult<ContributorSample[]>> {
+    return this.fetchList(ref, '/contributors?per_page=100', GitHubContributorsSchema, options, 100, normalizeContributors, (raw) => raw.length);
   }
 
   async getCommits(
@@ -414,93 +430,38 @@ export class GitHubProvider implements RepoProvider {
     const query = options.sinceIso
       ? `?per_page=100&since=${encodeURIComponent(options.sinceIso)}`
       : '?per_page=100';
-    try {
-      const res = await this.client.request(this.repoPath(ref, `/commits${query}`), GitHubCommitsSchema, options);
-      return {
-        data: normalizeCommits(res.data),
-        etag: res.etag,
-        rateLimit: res.rateLimit,
-        notModified: false,
-        fetchedAt: res.fetchedAt,
-        truncated: truncatedFor(res.hasNextPage, res.data.length, 100),
-      };
-    } catch (error) {
-      // 409 on an empty repository: no commits is the truth.
-      if (isEmptyRepositoryError(error)) return emptyResult(error, []);
-      throw error;
-    }
+    // 409 on an empty repository: no commits is the truth
+    // (fetchList maps empty-repository answers to []).
+    return this.fetchList(
+      ref,
+      `/commits${query}`,
+      GitHubCommitsSchema,
+      options,
+      100,
+      normalizeCommits,
+      (raw) => raw.length,
+    );
   }
 
   async getReleases(
     ref: RepoRef,
     options: ProviderFetchOptions = {},
   ): Promise<ProviderFetchResult<ReleaseSample[]>> {
-    try {
-      const res = await this.client.request(
-        this.repoPath(ref, '/releases?per_page=20'),
-        GitHubReleasesSchema,
-        options,
-      );
-      return {
-        data: normalizeReleases(res.data),
-        etag: res.etag,
-        rateLimit: res.rateLimit,
-        notModified: false,
-        fetchedAt: res.fetchedAt,
-        truncated: truncatedFor(res.hasNextPage, res.data.length, 20),
-      };
-    } catch (error) {
-      if (isEmptyRepositoryError(error)) return emptyResult(error, []);
-      throw error;
-    }
+    return this.fetchList(ref, '/releases?per_page=20', GitHubReleasesSchema, options, 20, normalizeReleases, (raw) => raw.length);
   }
 
   async getIssues(
     ref: RepoRef,
     options: ProviderFetchOptions = {},
   ): Promise<ProviderFetchResult<IssueSample[]>> {
-    try {
-      const res = await this.client.request(
-        this.repoPath(ref, '/issues?state=all&per_page=100'),
-        GitHubIssuesSchema,
-        options,
-      );
-      return {
-        data: normalizeIssues(res.data),
-        etag: res.etag,
-        rateLimit: res.rateLimit,
-        notModified: false,
-        fetchedAt: res.fetchedAt,
-        truncated: truncatedFor(res.hasNextPage, res.data.length, 100),
-      };
-    } catch (error) {
-      if (isEmptyRepositoryError(error)) return emptyResult(error, []);
-      throw error;
-    }
+    return this.fetchList(ref, '/issues?state=all&per_page=100', GitHubIssuesSchema, options, 100, normalizeIssues, (raw) => raw.length);
   }
 
   async getPulls(
     ref: RepoRef,
     options: ProviderFetchOptions = {},
   ): Promise<ProviderFetchResult<PullSample[]>> {
-    try {
-      const res = await this.client.request(
-        this.repoPath(ref, '/pulls?state=all&per_page=100'),
-        GitHubPullsSchema,
-        options,
-      );
-      return {
-        data: normalizePulls(res.data),
-        etag: res.etag,
-        rateLimit: res.rateLimit,
-        notModified: false,
-        fetchedAt: res.fetchedAt,
-        truncated: truncatedFor(res.hasNextPage, res.data.length, 100),
-      };
-    } catch (error) {
-      if (isEmptyRepositoryError(error)) return emptyResult(error, []);
-      throw error;
-    }
+    return this.fetchList(ref, '/pulls?state=all&per_page=100', GitHubPullsSchema, options, 100, normalizePulls, (raw) => raw.length);
   }
 
   async getCommunityProfile(

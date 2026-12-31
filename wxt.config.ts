@@ -11,7 +11,7 @@ export default defineConfig({
     name: 'RepoRadar',
     description:
       'Evidence-based repository intelligence for GitHub — transparent maintenance signals, with the evidence behind every score.',
-    version: '0.3.0',
+    version: '0.3.1',
     // 'downloads' (Build 5): report/comparison exports. No other
     // new permission — the extension still only touches GitHub.
     permissions: ['storage', 'sidePanel', 'downloads'],

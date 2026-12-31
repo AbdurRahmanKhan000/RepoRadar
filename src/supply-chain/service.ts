@@ -44,7 +44,12 @@ import {
   parseManifest,
 } from './manifests';
 import { OsvClient } from './osv-client';
-import { MAX_DEPS_DEV_LOOKUPS, isAbandoned, scoreSupplyChainRisk } from './scoring';
+import {
+  MAX_DEPS_DEV_LOOKUPS,
+  SUPPLY_CHAIN_MODEL_VERSION,
+  isAbandoned,
+  scoreSupplyChainRisk,
+} from './scoring';
 import type { DependencyInfo, SupplyChainData, VulnerabilityInfo } from './types';
 
 
@@ -60,6 +65,7 @@ export function unknownSupplyChain(
     riskScore: null,
     riskLabel: null,
     provisional: true,
+    modelVersion: SUPPLY_CHAIN_MODEL_VERSION,
     depsScanned: 0,
     depsChecked: 0,
     vulnerableDeps: 0,
@@ -121,6 +127,12 @@ export class SupplyChainService {
       rootPaths = listing.data.entries.filter((e) => e.type === 'file').map((e) => e.path);
     } catch (error) {
       if (error instanceof ProviderError) {
+        // Rate-limited discovery is a budget deferral, not a
+        // mysterious failure: say so plainly (owner Batch 9
+        // screenshot showed generic "could not be checked").
+        if (error.code === 'RATE_LIMITED') {
+          return deferredSupplyChain(fetchedAt, error.rateLimit);
+        }
         return unknownSupplyChain(fetchedAt, toErrorData(error));
       }
       throw error;
@@ -155,6 +167,7 @@ export class SupplyChainService {
         vulnerabilities: [],
         riskScore: null,
         riskLabel: null,
+        modelVersion: SUPPLY_CHAIN_MODEL_VERSION,
         depsScanned: 0,
         depsChecked: 0,
         vulnerableDeps: 0,
@@ -175,6 +188,7 @@ export class SupplyChainService {
     //     never silently treated as an empty manifest. ---
     const parsedDeps: DependencyInfo[] = [];
     const failedManifests: string[] = [];
+    const diagnostics: string[] = [];
     let truncated = listingTruncated;
     // Bounded-parallel manifest fetches (Batch 9): up to 4 at
     // once instead of strictly sequential. Budget stays exact:
@@ -192,6 +206,7 @@ export class SupplyChainService {
     const manifestResults: (DependencyInfo[] | null)[] = new Array(manifests.length).fill(null);
     let nextManifest = 0;
     let deferredForBudget = false;
+    let manifestRateLimited = false;
     const manifestWorker = async () => {
       while (nextManifest < manifests.length) {
         const index = nextManifest++;
@@ -210,7 +225,20 @@ export class SupplyChainService {
           const parsed = parseManifest(manifest.ecosystem, res.data, manifest.path);
           manifest.depCount = parsed.length;
           manifestResults[index] = parsed;
-        } catch {
+        } catch (error) {
+          // Record WHY (fetch vs parse, error code) instead of
+          // swallowing it: diagnostics travel with the result.
+          const detail =
+            error instanceof ProviderError
+              ? `${error.code}${error.status ? ` ${error.status}` : ''}: ${error.message}`
+              : error instanceof Error
+                ? error.message
+                : 'unknown error';
+          if (error instanceof ProviderError && error.code === 'RATE_LIMITED') {
+            manifestRateLimited = true;
+            rateLimit = mergeLatestRateLimit(rateLimit, error.rateLimit);
+          }
+          diagnostics.push(`Manifest ${manifest.path} could not be read (${detail}).`);
           manifest.depCount = 0;
           manifest.failed = true;
           manifestResults[index] = null;
@@ -238,6 +266,9 @@ export class SupplyChainService {
       if (parsed) parsedDeps.push(...parsed);
       else failedManifests.push(manifest.path);
     });
+    if (manifestRateLimited && failedManifests.length === manifests.length) {
+      return { ...deferredSupplyChain(fetchedAt, rateLimit), manifests, hasLockfile, lockfiles, failedManifests, diagnostics };
+    }
     if (failedManifests.length === manifests.length) {
       // Every manifest unreadable: dependency risk is unknown,
       // not zero and not "low".
@@ -285,7 +316,10 @@ export class SupplyChainService {
           const key = `${dep.ecosystem}:${dep.name.toLowerCase()}`;
           try {
             latestByKey.set(key, await this.depsDev.getLatestRelease(dep.ecosystem, dep.name));
-          } catch {
+          } catch (error) {
+            diagnostics.push(
+              `deps.dev lookup failed for ${dep.ecosystem}:${dep.name} (${error instanceof Error ? error.message : 'unknown error'}); abandonment unknown for it.`,
+            );
             latestByKey.set(key, null);
           }
         }
@@ -316,6 +350,8 @@ export class SupplyChainService {
           riskScore: null,
           riskLabel: null,
           provisional: true,
+          modelVersion: SUPPLY_CHAIN_MODEL_VERSION,
+          diagnostics,
           depsScanned: dependencies.length,
           depsChecked: 0,
           vulnerableDeps: 0,
@@ -382,6 +418,8 @@ export class SupplyChainService {
       riskScore: score,
       riskLabel: label,
       provisional,
+      modelVersion: SUPPLY_CHAIN_MODEL_VERSION,
+      diagnostics,
       depsScanned: dependencies.length,
       depsChecked: checkable.length,
       vulnerableDeps,

@@ -22,6 +22,9 @@ import { z } from 'zod';
 
 import { ProviderError, type RateLimitInfo } from '../../domain/repository';
 import { isRateLimitExhausted, parseRateLimit } from '../../api/rate-limit';
+import { NotModifiedError } from '../types';
+
+export { NotModifiedError };
 
 export interface GitHubRequestOptions {
   etag?: string;
@@ -290,21 +293,6 @@ export class GitHubApiClient {
       fetchedAt,
       hasNextPage: linkHasNextPage(response.headers.get('link')),
     };
-  }
-}
-
-/** Thrown (and caught by the service) when the API answers 304. */
-export class NotModifiedError extends Error {
-  readonly rateLimit: RateLimitInfo;
-  readonly etag: string | null;
-  readonly fetchedAt: string;
-
-  constructor(rateLimit: RateLimitInfo, etag: string | null, fetchedAt: string) {
-    super('Not modified');
-    this.name = 'NotModifiedError';
-    this.rateLimit = rateLimit;
-    this.etag = etag;
-    this.fetchedAt = fetchedAt;
   }
 }
 
