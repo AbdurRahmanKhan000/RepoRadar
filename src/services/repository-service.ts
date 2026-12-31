@@ -741,8 +741,10 @@ export function verdictInput(
   const hasEverReleased = releasesKnown && (activity.releases?.length ?? 0) > 0;
   return {
     overallScore: report.overallScore,
+    overallScoreRaw: report.overallScoreRaw,
     grade: report.grade,
     coverage: report.coverage,
+    coverageRaw: report.coverageRaw,
     confidence: report.confidence,
     provisional: report.provisional,
     archived: facts.archived,
@@ -752,8 +754,10 @@ export function verdictInput(
     releasesKnown,
     medianOpenIssueAgeDays,
     trajectory: trajectory.classification,
+    trajectoryDeferred: trajectory.deferred ?? false,
     supplyChain: {
       status: supplyChain.status,
+      deferred: supplyChain.deferred ?? false,
       riskLabel: supplyChain.riskLabel,
       criticalCount: supplyChain.vulnerabilities.filter((v) => v.severity === 'critical').length,
       highCount: supplyChain.vulnerabilities.filter((v) => v.severity === 'high').length,

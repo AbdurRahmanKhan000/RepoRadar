@@ -38,7 +38,7 @@ describe('buildVerdict — Use it', () => {
     expect(verdict.label).toBe('use');
     expect(verdict.title).toBe('Use it');
     expect(verdict.subtitle).toContain('Adoption signal');
-    expect(verdict.modelVersion).toBe('1.0.0');
+    expect(verdict.modelVersion).toBe('1.1.0');
     expect(verdict.reasons.map((r) => r.evidenceKey)).toContain('overallScore');
     expect(verdict.reasons.map((r) => r.evidenceKey)).toContain('supplyChain');
   });
@@ -215,10 +215,81 @@ describe('buildVerdict — Not enough data', () => {
     expect(verdict.reasons.some((r) => r.text.includes('Activity trend could not be measured'))).toBe(true);
     expect(verdict.reasons.some((r) => r.text.includes('Supply-chain risk could not be checked'))).toBe(true);
   });
-  it('provisional beats Stay away (an archived repo with no data)', () => {
+  it('hard warning beats provisional (archived repo, score withheld)', () => {
     const verdict = buildVerdict(
       input({ provisional: true, overallScore: null, grade: null, coverage: 10, archived: true }),
     );
-    expect(verdict.label).toBe('not-enough-data');
+    expect(verdict.label).toBe('avoid');
+    expect(verdict.reasons[0]?.evidenceKey).toBe('archived');
+    expect(verdict.reasons.some((r) => r.text.includes('Coverage is only 10%'))).toBe(true);
+  });
+});
+
+describe('buildVerdict — Batch 5 contradictions', () => {
+  it('74.9 is caution, never Use it (finding 20)', () => {
+    const verdict = buildVerdict(input({ overallScore: 74.9, grade: 'C' }));
+    expect(verdict.label).toBe('caution');
+    expect(verdict.reasons[0]?.evidenceKey).toBe('overallScore');
+  });
+  it('raw 74.99 displaying as 75.0 is caution; raw 75.0 can be Use it', () => {
+    expect(buildVerdict(input({ overallScore: 75, overallScoreRaw: 74.99, grade: 'C' })).label).toBe('caution');
+    expect(buildVerdict(input({ overallScore: 75, overallScoreRaw: 75, grade: 'B' })).label).toBe('use');
+  });
+  it('raw coverage below 65 withholds Use it even if display rounds to 65', () => {
+    const verdict = buildVerdict(input({ coverage: 65, coverageRaw: 64.96 }));
+    expect(verdict.label).toBe('caution');
+    expect(verdict.reasons.some((r) => r.evidenceKey === 'coverage')).toBe(true);
+  });
+  it('provisional critical vulnerability is Stay away with coverage noted', () => {
+    const verdict = buildVerdict(input({
+      provisional: true, overallScore: null, grade: null, coverage: 22,
+      supplyChain: { status: 'ok', riskLabel: 'high', criticalCount: 1, highCount: 0, totalVulnerabilities: 1, depsScanned: 4 },
+    }));
+    expect(verdict.label).toBe('avoid');
+    expect(verdict.reasons[0]?.text).toContain('1 critical vulnerability');
+    expect(verdict.reasons.some((r) => r.text.includes('Coverage is only 22%'))).toBe(true);
+  });
+  it('null supply chain withholds Use it', () => {
+    const verdict = buildVerdict(input({ supplyChain: null }));
+    expect(verdict.label).toBe('caution');
+    expect(verdict.reasons.some((r) => r.text.includes('was not checked'))).toBe(true);
+  });
+  it('deferred supply chain withholds Use it and says why', () => {
+    const verdict = buildVerdict(input({
+      supplyChain: { status: 'unknown', deferred: true, riskLabel: null, criticalCount: 0, highCount: 0, totalVulnerabilities: 0, depsScanned: 0 },
+    }));
+    expect(verdict.label).toBe('caution');
+    expect(verdict.reasons.some((r) => r.text.includes('deferred to save GitHub budget'))).toBe(true);
+  });
+  it('unknown last push withholds Use it', () => {
+    const verdict = buildVerdict(input({ daysSincePush: null }));
+    expect(verdict.label).toBe('caution');
+    expect(verdict.reasons.some((r) => r.evidenceKey === 'daysSincePush')).toBe(true);
+  });
+  it('unknown, insufficient and deferred trajectory each withhold Use it', () => {
+    for (const trajectory of ['unknown', 'insufficient'] as const) {
+      const verdict = buildVerdict(input({ trajectory }));
+      expect(verdict.label).toBe('caution');
+      expect(verdict.reasons.some((r) => r.evidenceKey === 'trajectory')).toBe(true);
+    }
+    const deferred = buildVerdict(input({ trajectory: 'unknown', trajectoryDeferred: true }));
+    expect(deferred.label).toBe('caution');
+    expect(deferred.reasons.some((r) => r.text.includes('deferred'))).toBe(true);
+  });
+  it('low score with low coverage is caution with honest wording, not middling', () => {
+    const verdict = buildVerdict(input({ overallScore: 30, grade: 'F', coverage: 55 }));
+    expect(verdict.label).toBe('caution');
+    expect(verdict.reasons[0]?.text).toContain('below 40');
+    expect(verdict.reasons[0]?.text).not.toContain('middling');
+  });
+  it('reasons are de-duplicated and keys are known evidence keys', () => {
+    const verdict = buildVerdict(input({
+      provisional: true, overallScore: null, grade: null, coverage: 10, archived: true,
+      unknownCategories: ['Community', 'Community'],
+    }));
+    const texts = verdict.reasons.map((r) => r.text);
+    expect(new Set(texts).size).toBe(texts.length);
+    const known = new Set(['archived','supplyChain','overallScore','daysSincePush','trajectory','coverage','daysSinceLatestRelease','openIssueAge']);
+    expect(verdict.reasons.every((r) => known.has(r.evidenceKey))).toBe(true);
   });
 });

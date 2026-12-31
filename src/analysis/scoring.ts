@@ -528,8 +528,10 @@ export function buildReport(
   return {
     repoId: facts.id,
     overallScore,
+    overallScoreRaw: overallRaw,
     grade: gradeFor(overallRaw),
     coverage,
+    coverageRaw,
     confidence,
     provisional,
     scoreModelVersion: SCORE_MODEL_VERSION,

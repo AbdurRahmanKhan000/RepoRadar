@@ -1,54 +1,60 @@
-// Verdict — 0.3.0. Pure, deterministic rule engine (version
-// 1.0.0): same inputs → same verdict and same ordered reasons.
-// The verdict is an ADOPTION SIGNAL based on public repository
+// Verdict — pure, deterministic rule engine (version 1.1.0):
+// same inputs → same verdict and same ordered reasons. The
+// verdict is an ADOPTION SIGNAL based on public repository
 // evidence — never "safe" or "secure". Every reason cites the
 // exact evidence key that triggered it, so the UI can open the
 // evidence behind it.
 //
 // Rules, in priority order:
-//   1. Not enough data — provisional (coverage < 40%): the score
-//      does not exist, so no adoption signal can be given. Reasons
-//      list what is missing.
-//   2. Stay away — any of:
-//      archived; score < 40 with coverage ≥ 65%; ≥1 Critical
-//      vulnerability; no push in 365+ days AND no release in 365+
-//      days (a repo that never released counts as "no release in
-//      365+ days" here); trajectory Declining AND score < 60.
-//   3. Use with caution — any of:
-//      score 40–74; any High vulnerability; trajectory Declining;
-//      coverage < 65%; no release in 12 months — only when the
-//      repo HAS released before (a repo that never released gets
-//      no penalty from this rule); supply-chain risk Elevated or
-//      High; supply-chain check unavailable (vulnerabilities
-//      cannot be confirmed absent — see note below); median open
-//      issue older than 180 days (supporting reason).
-//   4. Use it — score ≥ 75, coverage ≥ 65%, no High/Critical
-//      vulnerabilities, trajectory not Declining, and (no prior
-//      release OR latest release within 12 months).
-//   5. Fallback — defensive only; the rules above are exhaustive
-//      for any non-provisional report.
+//   1. Stay away (hard warnings) — archived, or ≥1 Critical
+//      vulnerability. These surface even when the report is
+//      provisional (coverage < 40%): a withheld score must not
+//      hide the two most decision-relevant facts. Coverage is
+//      noted in the reasons.
+//   2. Not enough data — provisional with no hard warning: the
+//      score does not exist, so no adoption signal can be given.
+//      Reasons list what is missing.
+//   3. Stay away — any of: score < 40 with coverage ≥ 65%;
+//      no push in 365+ days AND no release in 365+ days (a repo
+//      that never released counts as "no release in 365+ days"
+//      here); trajectory Declining AND score < 60.
+//   4. Use with caution — any of: score < 75; any High
+//      vulnerability; trajectory Declining, unknown, insufficient
+//      or deferred; coverage < 65%; no release in 12 months —
+//      only when the repo HAS released before; supply-chain risk
+//      Elevated or High; supply-chain check unavailable, deferred
+//      or not supplied; last-push date unknown; release history
+//      unknown; median open issue older than 180 days.
+//   5. Use it — asserted explicitly, all of: score ≥ 75,
+//      coverage ≥ 65%, not archived, no High/Critical
+//      vulnerabilities, supply chain actually checked (or no
+//      manifest), trajectory measured Growing/Stable, last push
+//      known, release history known and (no prior release OR
+//      latest release within 12 months).
+//
+// Thresholds use UNROUNDED score/coverage when available
+// (overallScoreRaw/coverageRaw, model 1.1.0 scoring): a raw
+// 74.99 displays as 75.0 but is caution, and a raw 75.0 is the
+// first "Use it" score. Display values appear in reason text.
 //
 // Interpretation notes (documented, not silent): when the
-// supply-chain check failed (status 'unknown'), "no High/Critical
-// vulnerabilities" cannot be asserted, so 'Use it' is withheld
-// and the verdict is 'Use with caution' with that reason. When
-// there is no manifest at all ('no-manifest'), there are no
-// dependencies to check, so "no High/Critical" holds by vacuity.
-// The same principle applies to releases: when the releases
-// endpoint failed (releasesKnown false), neither "has released
-// before" nor "no release in 12 months" can be asserted — the
-// release axis contributes no Stay-away/Caution trigger, and
-// 'Use it' is withheld (with a reason) because its release
-// condition cannot be confirmed. An unknown trajectory does NOT
-// block 'Use it': the rule says "trajectory not Declining", and
-// unknown is not Declining — missing data is already accounted
-// for by coverage.
+// supply-chain check failed, was deferred to save budget, or was
+// not supplied at all, "no High/Critical vulnerabilities" cannot
+// be asserted, so 'Use it' is withheld. When there is no
+// manifest ('no-manifest'), there are no dependencies to check,
+// so that condition holds by vacuity. The same principle applies
+// to releases: a failed releases endpoint withholds 'Use it'.
+// Trajectory is treated the same way (changed in verdict model
+// 1.1.0): unknown, insufficient (<12 weeks / all-zero) or
+// deferred trend data withholds 'Use it' with a stated reason —
+// an unmeasured axis must not read as a checked one. An unknown
+// last-push date likewise withholds 'Use it'.
 
 import type { Confidence, Grade } from '../domain/report';
 import type { RiskLabel } from '../supply-chain/types';
 import type { TrajectoryClassification } from './trajectory';
 
-export const VERDICT_MODEL_VERSION = '1.0.0';
+export const VERDICT_MODEL_VERSION = '1.1.0';
 
 export type VerdictLabel = 'use' | 'caution' | 'avoid' | 'not-enough-data';
 
@@ -70,6 +76,8 @@ export interface Verdict {
 
 export type SupplyChainVerdictInput = {
   status: 'ok' | 'no-manifest' | 'unknown';
+  /** True when the check was deliberately deferred (Batch 3). */
+  deferred?: boolean;
   riskLabel: RiskLabel | null;
   criticalCount: number;
   highCount: number;
@@ -78,9 +86,16 @@ export type SupplyChainVerdictInput = {
 };
 
 export interface VerdictInput {
+  /** Display score (1 decimal), or null when provisional. */
   overallScore: number | null;
+  /** Unrounded score for threshold decisions; falls back to
+   *  overallScore when absent. */
+  overallScoreRaw?: number | null;
   grade: Grade | null;
+  /** Display coverage (1 decimal). */
   coverage: number;
+  /** Unrounded coverage for thresholds; falls back to coverage. */
+  coverageRaw?: number;
   confidence: Confidence;
   provisional: boolean;
   archived: boolean;
@@ -92,6 +107,8 @@ export interface VerdictInput {
   releasesKnown: boolean;
   medianOpenIssueAgeDays: number | null;
   trajectory: TrajectoryClassification;
+  /** True when trajectory measurement was deferred (Batch 3). */
+  trajectoryDeferred?: boolean;
   supplyChain: SupplyChainVerdictInput | null;
   /** Labels of categories that could not be scored (for the
    *  "not enough data" reasons). */
@@ -101,6 +118,8 @@ export interface VerdictInput {
 const RELEASE_STALE_DAYS = 365;
 const PUSH_STALE_DAYS = 365;
 const OLD_OPEN_ISSUE_DAYS = 180;
+const USE_IT_MIN_SCORE = 75;
+const USE_IT_MIN_COVERAGE = 65;
 
 function labelTitle(label: VerdictLabel): string {
   switch (label) {
@@ -115,15 +134,33 @@ function labelTitle(label: VerdictLabel): string {
   }
 }
 
+function makeVerdict(label: VerdictLabel, reasons: VerdictReason[]): Verdict {
+  // De-duplicate identical reasons, preserving rule order.
+  const seen = new Set<string>();
+  const unique = reasons.filter((r) => {
+    const key = `${r.evidenceKey}\n${r.text}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  return {
+    label,
+    title: labelTitle(label),
+    subtitle: 'Adoption signal based on public repository evidence',
+    reasons: unique,
+    modelVersion: VERDICT_MODEL_VERSION,
+  };
+}
+
 export function buildVerdict(input: VerdictInput): Verdict {
-  const subtitle = 'Adoption signal based on public repository evidence';
   const sc = input.supplyChain;
   const critical = sc?.criticalCount ?? 0;
   const high = sc?.highCount ?? 0;
   const score = input.overallScore;
+  const scoreRaw = input.overallScoreRaw ?? input.overallScore;
+  const coverageRaw = input.coverageRaw ?? input.coverage;
 
-  // --- 1. Not enough data (provisional) ---
-  if (input.provisional) {
+  const missingReasons = (): VerdictReason[] => {
     const reasons: VerdictReason[] = [
       {
         text: `Coverage is only ${input.coverage}% — at least 40% is needed to score this repository.`,
@@ -138,26 +175,29 @@ export function buildVerdict(input: VerdictInput): Verdict {
     }
     if (input.trajectory === 'unknown') {
       reasons.push({
-        text: 'Activity trend could not be measured.',
+        text: input.trajectoryDeferred
+          ? 'Activity trend measurement was deferred to save GitHub budget.'
+          : 'Activity trend could not be measured.',
+        evidenceKey: 'trajectory',
+      });
+    } else if (input.trajectory === 'insufficient') {
+      reasons.push({
+        text: 'Activity trend has too little history to measure.',
         evidenceKey: 'trajectory',
       });
     }
-    if (sc?.status === 'unknown') {
+    if (sc === null || sc.status === 'unknown') {
       reasons.push({
-        text: 'Supply-chain risk could not be checked.',
+        text: sc?.deferred
+          ? 'Supply-chain check was deferred to save GitHub budget.'
+          : 'Supply-chain risk could not be checked.',
         evidenceKey: 'supplyChain',
       });
     }
-    return {
-      label: 'not-enough-data',
-      title: labelTitle('not-enough-data'),
-      subtitle,
-      reasons,
-      modelVersion: VERDICT_MODEL_VERSION,
-    };
-  }
+    return reasons;
+  };
 
-  // --- 2. Stay away ---
+  // --- 1+3. Stay away ---
   const avoidReasons: VerdictReason[] = [];
   if (input.archived) {
     avoidReasons.push({
@@ -165,16 +205,17 @@ export function buildVerdict(input: VerdictInput): Verdict {
       evidenceKey: 'archived',
     });
   }
-  if (score !== null && score < 40 && input.coverage >= 65) {
-    avoidReasons.push({
-      text: `Health score ${score} is below 40, with ${input.coverage}% coverage.`,
-      evidenceKey: 'overallScore',
-    });
-  }
   if (critical >= 1) {
     avoidReasons.push({
       text: `${critical} critical ${critical === 1 ? 'vulnerability' : 'vulnerabilities'} in its dependencies.`,
       evidenceKey: 'supplyChain',
+    });
+  }
+  const hardWarning = avoidReasons.length > 0;
+  if (scoreRaw !== null && scoreRaw < 40 && coverageRaw >= USE_IT_MIN_COVERAGE) {
+    avoidReasons.push({
+      text: `Health score ${score} is below 40, with ${input.coverage}% coverage.`,
+      evidenceKey: 'overallScore',
     });
   }
   const noPushYear =
@@ -196,27 +237,39 @@ export function buildVerdict(input: VerdictInput): Verdict {
       evidenceKey: 'daysSincePush',
     });
   }
-  if (input.trajectory === 'declining' && score !== null && score < 60) {
+  if (input.trajectory === 'declining' && scoreRaw !== null && scoreRaw < 60) {
     avoidReasons.push({
       text: `Activity is declining and the health score is below 60 (${score}).`,
       evidenceKey: 'trajectory',
     });
   }
-  if (avoidReasons.length > 0) {
-    return {
-      label: 'avoid',
-      title: labelTitle('avoid'),
-      subtitle,
-      reasons: avoidReasons,
-      modelVersion: VERDICT_MODEL_VERSION,
-    };
+  if (hardWarning || (!input.provisional && avoidReasons.length > 0)) {
+    // Provisional + hard warning: surface the warning first, then
+    // note the withheld score — never hide it behind coverage.
+    return makeVerdict(
+      'avoid',
+      input.provisional ? [...avoidReasons, ...missingReasons()] : avoidReasons,
+    );
   }
 
-  // --- 3. Use with caution ---
+  // --- 2. Not enough data (provisional, no hard warning) ---
+  if (input.provisional) {
+    return makeVerdict('not-enough-data', missingReasons());
+  }
+
+  // --- 4. Use with caution ---
   const cautionReasons: VerdictReason[] = [];
-  if (score !== null && score >= 40 && score <= 74) {
+  if (scoreRaw === null) {
     cautionReasons.push({
-      text: `Health score ${score} is middling — solid in places, weak in others.`,
+      text: 'Health score could not be calculated from the available evidence.',
+      evidenceKey: 'overallScore',
+    });
+  } else if (scoreRaw < USE_IT_MIN_SCORE) {
+    cautionReasons.push({
+      text:
+        scoreRaw < 40
+          ? `Health score ${score} is below 40, but coverage is too low to judge it firmly.`
+          : `Health score ${score} is middling — solid in places, weak in others.`,
       evidenceKey: 'overallScore',
     });
   }
@@ -231,11 +284,29 @@ export function buildVerdict(input: VerdictInput): Verdict {
       text: 'Commit activity is declining.',
       evidenceKey: 'trajectory',
     });
+  } else if (input.trajectory === 'unknown') {
+    cautionReasons.push({
+      text: input.trajectoryDeferred
+        ? 'Activity trend measurement was deferred to save GitHub budget — the trend is unknown.'
+        : 'Activity trend could not be measured — the trend is unknown.',
+      evidenceKey: 'trajectory',
+    });
+  } else if (input.trajectory === 'insufficient') {
+    cautionReasons.push({
+      text: 'Activity trend has too little history to measure yet.',
+      evidenceKey: 'trajectory',
+    });
   }
-  if (input.coverage < 65) {
+  if (coverageRaw < USE_IT_MIN_COVERAGE) {
     cautionReasons.push({
       text: `Coverage is ${input.coverage}% — some evidence is missing.`,
       evidenceKey: 'coverage',
+    });
+  }
+  if (input.daysSincePush === null) {
+    cautionReasons.push({
+      text: 'Last push date is unknown — recent activity cannot be confirmed.',
+      evidenceKey: 'daysSincePush',
     });
   }
   if (
@@ -266,9 +337,16 @@ export function buildVerdict(input: VerdictInput): Verdict {
       evidenceKey: 'supplyChain',
     });
   }
-  if (sc?.status === 'unknown') {
+  if (sc === null) {
     cautionReasons.push({
-      text: 'Supply-chain risk could not be checked — vulnerabilities are unknown.',
+      text: 'Supply-chain risk was not checked — vulnerabilities are unknown.',
+      evidenceKey: 'supplyChain',
+    });
+  } else if (sc.status === 'unknown') {
+    cautionReasons.push({
+      text: sc.deferred
+        ? 'Supply-chain check was deferred to save GitHub budget — vulnerabilities are unknown.'
+        : 'Supply-chain risk could not be checked — vulnerabilities are unknown.',
       evidenceKey: 'supplyChain',
     });
   }
@@ -279,23 +357,48 @@ export function buildVerdict(input: VerdictInput): Verdict {
     });
   }
   if (cautionReasons.length > 0) {
-    return {
-      label: 'caution',
-      title: labelTitle('caution'),
-      subtitle,
-      reasons: cautionReasons,
-      modelVersion: VERDICT_MODEL_VERSION,
-    };
+    return makeVerdict('caution', cautionReasons);
   }
 
-  // --- 4. Use it ---
-  const useReasons: VerdictReason[] = [];
-  if (score !== null) {
-    useReasons.push({
+  // --- 5. Use it — every precondition asserted explicitly. Any
+  // failure here is a rule bug, so fail closed to caution rather
+  // than fall through to "Use it" (the 74.9 gap, finding 20).
+  const releaseConditionMet =
+    input.releasesKnown &&
+    (!input.hasEverReleased ||
+      (input.daysSinceLatestRelease !== null &&
+        input.daysSinceLatestRelease < RELEASE_STALE_DAYS));
+  const useItPreconditionsMet =
+    !input.archived &&
+    scoreRaw !== null &&
+    scoreRaw >= USE_IT_MIN_SCORE &&
+    coverageRaw >= USE_IT_MIN_COVERAGE &&
+    critical === 0 &&
+    high === 0 &&
+    sc !== null &&
+    sc.status !== 'unknown' &&
+    sc.riskLabel !== 'elevated' &&
+    sc.riskLabel !== 'high' &&
+    (input.trajectory === 'growing' || input.trajectory === 'stable') &&
+    input.daysSincePush !== null &&
+    releaseConditionMet &&
+    (input.medianOpenIssueAgeDays === null ||
+      input.medianOpenIssueAgeDays <= OLD_OPEN_ISSUE_DAYS);
+  if (!useItPreconditionsMet) {
+    return makeVerdict('caution', [
+      {
+        text: 'Not every adoption check could be confirmed from the available evidence.',
+        evidenceKey: 'coverage',
+      },
+    ]);
+  }
+
+  const useReasons: VerdictReason[] = [
+    {
       text: `Health score ${score}${input.grade ? ` (grade ${input.grade})` : ''} with ${input.coverage}% coverage.`,
       evidenceKey: 'overallScore',
-    });
-  }
+    },
+  ];
   if (sc?.status === 'no-manifest') {
     useReasons.push({
       text: 'No dependencies to check — this repository ships no dependency manifest.',
@@ -310,10 +413,18 @@ export function buildVerdict(input: VerdictInput): Verdict {
       evidenceKey: 'supplyChain',
     });
   }
-  if (input.trajectory === 'growing') {
-    useReasons.push({ text: 'Commit activity is growing.', evidenceKey: 'trajectory' });
-  } else if (input.trajectory === 'stable') {
-    useReasons.push({ text: 'Commit activity is stable.', evidenceKey: 'trajectory' });
+  useReasons.push({
+    text:
+      input.trajectory === 'growing'
+        ? 'Commit activity is growing.'
+        : 'Commit activity is stable.',
+    evidenceKey: 'trajectory',
+  });
+  if (input.daysSincePush !== null) {
+    useReasons.push({
+      text: `Latest push was ${input.daysSincePush} ${input.daysSincePush === 1 ? 'day' : 'days'} ago.`,
+      evidenceKey: 'daysSincePush',
+    });
   }
   if (!input.hasEverReleased) {
     useReasons.push({
@@ -326,11 +437,5 @@ export function buildVerdict(input: VerdictInput): Verdict {
       evidenceKey: 'daysSinceLatestRelease',
     });
   }
-  return {
-    label: 'use',
-    title: labelTitle('use'),
-    subtitle,
-    reasons: useReasons,
-    modelVersion: VERDICT_MODEL_VERSION,
-  };
+  return makeVerdict('use', useReasons);
 }

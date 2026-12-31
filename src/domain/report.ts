@@ -58,9 +58,14 @@ export interface RepositoryReport {
    *  decided on the unrounded value. Null when coverage < 40% —
    *  the report is provisional (spec §6.3). */
   overallScore: number | null;
+  /** Unrounded overall for threshold decisions (verdict bands);
+   *  null exactly when overallScore is null. */
+  overallScoreRaw: number | null;
   grade: Grade | null;
   /** 0–100: weight of available signals / total signal weight. */
   coverage: number;
+  /** Unrounded coverage for threshold decisions. */
+  coverageRaw: number;
   confidence: Confidence;
   /** True when coverage < 40%: overallScore is null. */
   provisional: boolean;

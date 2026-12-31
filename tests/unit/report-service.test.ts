@@ -238,7 +238,9 @@ describe('RepositoryService.getReport', () => {
     expect(trajectory.status).toBe('unknown');
     expect(trajectory.classification).toBe('unknown');
     expect(supplyChain.status).toBe('no-manifest');
-    expect(verdict.label).toBe('use');
+    // Verdict model 1.1.0: unknown trajectory withholds "Use it".
+    expect(verdict.label).toBe('caution');
+    expect(verdict.reasons.some((r) => r.evidenceKey === 'trajectory')).toBe(true);
     expect(verdict.reasons.length).toBeGreaterThan(0);
   });
 
