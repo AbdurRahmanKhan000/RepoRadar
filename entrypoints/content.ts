@@ -45,15 +45,28 @@ function removeEntrypoint(): void {
   document.getElementById(ENTRYPOINT_ID)?.remove();
 }
 
+// The repository the injected button currently points at.
+// Updated on every SPA navigation so the label and the click
+// target never go stale (Batch 9: previously the first repo's
+// aria-label and closure survived in-page navigation).
+let currentContext: RepoContext | null = null;
+
 function injectEntrypoint(context: RepoContext): void {
   ensureStyle();
-  if (document.getElementById(ENTRYPOINT_ID)) return;
+  currentContext = context;
+  const existing = document.getElementById(ENTRYPOINT_ID);
+  if (existing) {
+    existing.setAttribute('aria-label', `Analyze ${repoId(context)} with RepoRadar`);
+    return;
+  }
   const button = document.createElement('button');
   button.id = ENTRYPOINT_ID;
   button.type = 'button';
   button.textContent = 'Analyze with RepoRadar';
   button.setAttribute('aria-label', `Analyze ${repoId(context)} with RepoRadar`);
   button.addEventListener('click', () => {
+    const context = currentContext;
+    if (!context) return;
     // Fixes 0.2.1 — same gesture rule as the popup: sidePanel.open()
     // must be called where the click happened. A message hop to the
     // background loses the user activation and open() throws there.
@@ -78,18 +91,33 @@ function injectEntrypoint(context: RepoContext): void {
 }
 
 export default defineContentScript({
-  matches: ['https://github.com/*'],
+  // www.github.com parses as a repo host too (repo-url.ts), so
+  // the content script must run there as well (Batch 9).
+  matches: ['https://github.com/*', 'https://www.github.com/*'],
   main() {
     let currentKey = '';
 
     const sync = (): void => {
       const context = parseRepoFromUrl(window.location.href);
       const key = context ? repoId(context) : '';
-      if (key === currentKey && context !== null) return;
+      if (key === currentKey) return;
+      const hadContext = currentKey !== '';
       currentKey = key;
 
       if (!context) {
+        // Leaving a repository page clears the stored context
+        // (Batch 9): popup/panel must not keep showing the
+        // previous repo as if it were current.
         removeEntrypoint();
+        currentContext = null;
+        // Only clear when THIS tab was on a repository before:
+        // opening the GitHub home page in a new tab must not
+        // wipe the context another tab is analysing.
+        if (!hadContext) return;
+        void browser.storage.local.remove(LAST_REPO_STORAGE_KEY).catch(() => undefined);
+        void browser.runtime
+          .sendMessage({ type: 'REPOSITORY_CONTEXT_CLEARED', url: window.location.href })
+          .catch(() => undefined);
         return;
       }
 

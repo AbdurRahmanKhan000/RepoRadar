@@ -176,26 +176,68 @@ export class SupplyChainService {
     const parsedDeps: DependencyInfo[] = [];
     const failedManifests: string[] = [];
     let truncated = listingTruncated;
-    for (const manifest of manifests) {
-      // Budget gate: if the listing (or a previous manifest)
-      // reported an exhausted window, further manifest fetches
-      // cannot succeed — defer the rest honestly instead of
-      // spending requests that are guaranteed to fail.
-      if (rateLimit?.remaining !== null && rateLimit?.remaining !== undefined && rateLimit.remaining <= 0) {
-        return { ...deferredSupplyChain(fetchedAt, rateLimit), manifests, hasLockfile, lockfiles };
-      }
-      try {
-        const res = await this.provider.getFileContent(ref, manifest.path);
-        rateLimit = mergeLatestRateLimit(rateLimit, res.rateLimit);
-        const parsed = parseManifest(manifest.ecosystem, res.data, manifest.path);
-        manifest.depCount = parsed.length;
-        parsedDeps.push(...parsed);
-      } catch {
-        manifest.depCount = 0;
-        manifest.failed = true;
-        failedManifests.push(manifest.path);
-      }
+    // Bounded-parallel manifest fetches (Batch 9): up to 4 at
+    // once instead of strictly sequential. Budget stays exact:
+    // initial concurrency is capped by the reported remaining
+    // budget, and a worker never launches after the window is
+    // reported exhausted — unlaunched manifests defer the whole
+    // check honestly instead of spending guaranteed failures.
+    if (
+      rateLimit?.remaining !== null &&
+      rateLimit?.remaining !== undefined &&
+      rateLimit.remaining <= 0
+    ) {
+      return { ...deferredSupplyChain(fetchedAt, rateLimit), manifests, hasLockfile, lockfiles };
     }
+    const manifestResults: (DependencyInfo[] | null)[] = new Array(manifests.length).fill(null);
+    let nextManifest = 0;
+    let deferredForBudget = false;
+    const manifestWorker = async () => {
+      while (nextManifest < manifests.length) {
+        const index = nextManifest++;
+        const manifest = manifests[index] as (typeof manifests)[number];
+        if (
+          rateLimit?.remaining !== null &&
+          rateLimit?.remaining !== undefined &&
+          rateLimit.remaining <= 0
+        ) {
+          deferredForBudget = true;
+          continue;
+        }
+        try {
+          const res = await this.provider.getFileContent(ref, manifest.path);
+          rateLimit = mergeLatestRateLimit(rateLimit, res.rateLimit);
+          const parsed = parseManifest(manifest.ecosystem, res.data, manifest.path);
+          manifest.depCount = parsed.length;
+          manifestResults[index] = parsed;
+        } catch {
+          manifest.depCount = 0;
+          manifest.failed = true;
+          manifestResults[index] = null;
+        }
+      }
+    };
+    const manifestConcurrency = Math.max(
+      1,
+      Math.min(
+        4,
+        manifests.length,
+        rateLimit?.remaining === null || rateLimit?.remaining === undefined
+          ? 4
+          : rateLimit.remaining,
+      ),
+    );
+    await Promise.all(
+      Array.from({ length: manifestConcurrency }, () => manifestWorker()),
+    );
+    if (deferredForBudget) {
+      return { ...deferredSupplyChain(fetchedAt, rateLimit), manifests, hasLockfile, lockfiles };
+    }
+    manifests.forEach((manifest, i) => {
+      const parsed = manifestResults[i];
+      if (parsed) parsedDeps.push(...parsed);
+      else failedManifests.push(manifest.path);
+    });
     if (failedManifests.length === manifests.length) {
       // Every manifest unreadable: dependency risk is unknown,
       // not zero and not "low".
@@ -222,9 +264,37 @@ export class SupplyChainService {
     if (deduped.length > MAX_DEPENDENCIES) truncated = true;
     const dependencies = deduped.slice(0, MAX_DEPENDENCIES);
 
-    // --- 3. ONE OSV batch for every dependency with a version. ---
-    let vulnerabilities: VulnerabilityInfo[] = [];
+    // --- 3+4. ONE OSV batch and the deps.dev lookups run
+    //     CONCURRENTLY (Batch 9): they are independent services,
+    //     and serialising them was seconds of the first load.
+    //     deps.dev lookups are bounded-parallel (4 at once). ---
     const checkable = dependencies.filter((d) => d.osvChecked && d.checkVersion !== null);
+    const lookupTargets = [
+      ...new Map(
+        dependencies
+          .filter((d) => d.specKind !== 'non-registry')
+          .map((d) => [`${d.ecosystem}:${d.name.toLowerCase()}`, d]),
+      ).values(),
+    ].slice(0, MAX_DEPS_DEV_LOOKUPS);
+    const latestByKey = new Map<string, string | null>();
+    const depsDevTask = (async () => {
+      let next = 0;
+      const worker = async () => {
+        while (next < lookupTargets.length) {
+          const dep = lookupTargets[next++] as (typeof lookupTargets)[number];
+          const key = `${dep.ecosystem}:${dep.name.toLowerCase()}`;
+          try {
+            latestByKey.set(key, await this.depsDev.getLatestRelease(dep.ecosystem, dep.name));
+          } catch {
+            latestByKey.set(key, null);
+          }
+        }
+      };
+      await Promise.all(
+        Array.from({ length: Math.min(4, lookupTargets.length) }, () => worker()),
+      );
+    })();
+    let vulnerabilities: VulnerabilityInfo[] = [];
     try {
       vulnerabilities = await this.osv.queryBatch(
         checkable.map((d) => ({
@@ -264,26 +334,7 @@ export class SupplyChainService {
       throw error;
     }
 
-    // --- 4. deps.dev: latest release per unique registry
-    //     dependency, cap 10 lookups, failure-isolated.
-    //     Non-registry deps are never looked up by name — a
-    //     local file: package is not the registry package. ---
-    const lookupTargets = [
-      ...new Map(
-        dependencies
-          .filter((d) => d.specKind !== 'non-registry')
-          .map((d) => [`${d.ecosystem}:${d.name.toLowerCase()}`, d]),
-      ).values(),
-    ].slice(0, MAX_DEPS_DEV_LOOKUPS);
-    const latestByKey = new Map<string, string | null>();
-    for (const dep of lookupTargets) {
-      const key = `${dep.ecosystem}:${dep.name.toLowerCase()}`;
-      try {
-        latestByKey.set(key, await this.depsDev.getLatestRelease(dep.ecosystem, dep.name));
-      } catch {
-        latestByKey.set(key, null);
-      }
-    }
+    await depsDevTask;
     let abandonedChecked = 0;
     let abandonedCount = 0;
     for (const dep of dependencies) {

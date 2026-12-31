@@ -273,7 +273,7 @@ function sleep(ms: number): Promise<void> {
  *  GitHub computes stats on demand and one retry after 3 s was
  *  often not enough (owner: arkDrop collected, DevCost-Lens
  *  unavailable minutes later). Bounded backoff: up to 4 attempts
- *  total, waiting 2 s / 4 s / 8 s between them — but a retry is
+ *  total, waiting 0.5 s / 1.5 s / 3 s between them (Batch 9 capped the total wait at 5 s and decoupled the fetch from the core score, so retries no longer block first paint) — but a retry is
  *  only spent when the reported budget can afford it: with
  *  ≤2 requests remaining we stop and report unknown, preserving
  *  the Batch 3 budget rules. Unknown remaining (no headers)
@@ -283,7 +283,7 @@ function sleep(ms: number): Promise<void> {
  *  sample is the newest 100 commits in 90 days, so weekly
  *  buckets from it would be cap-biased and could not honestly
  *  stand in for 52-week stats. */
-export const COMMIT_ACTIVITY_202_DELAYS_MS = [2_000, 4_000, 8_000] as const;
+export const COMMIT_ACTIVITY_202_DELAYS_MS = [500, 1_500, 3_000] as const;
 export const COMMIT_ACTIVITY_MIN_REMAINING_TO_RETRY = 3;
 
 export function shouldRetryCommitActivity(
@@ -585,12 +585,18 @@ export class GitHubProvider implements RepoProvider {
           rateLimit: res.rateLimit,
           notModified: false,
           fetchedAt: res.fetchedAt,
+          diagnostics: { status: 200, attempts: attempt + 1 },
         };
       } catch (error) {
         if (isEmptyRepositoryError(error)) {
           // 204/409: GitHub has no commit activity to report —
           // an empty sample (insufficient history), not unknown.
-          return emptyResult(error, []);
+          const empty = emptyResult(error, [] as CommitActivitySample[] | null);
+          empty.diagnostics = {
+            status: error instanceof ProviderError ? error.status : 204,
+            attempts: attempt + 1,
+          };
+          return empty;
         }
         const stillComputing =
           error instanceof ProviderError && error.code === 'INVALID_RESPONSE' && error.status === 202;
@@ -605,6 +611,7 @@ export class GitHubProvider implements RepoProvider {
           rateLimit: error.rateLimit,
           notModified: false,
           fetchedAt: new Date().toISOString(),
+          diagnostics: { status: 202, attempts: attempt + 1 },
         };
       }
     }

@@ -12,7 +12,8 @@ import fs from 'node:fs';
 //  (c) a stale cached report renders (labelled cached) instead
 //      of a blank panel when the live request fails;
 //  (d) zero page/console errors.
-// The ANALYSIS_ERROR reply is stubbed at chrome.runtime.sendMessage
+// The ANALYSIS_ERROR reply is stubbed at chrome.runtime.connect
+// (Batch 9 port protocol)
 // via addInitScript: Playwright interception does not reach the
 // service worker's fetch and local Chromium has no external
 // internet, so a real GitHub 403 cannot be produced here. The
@@ -71,30 +72,35 @@ async function openRateLimitedPanel(hasCachedReport) {
   await panel.addInitScript((cached) => {
     window.__rrCalls = [];
     const resetAtMs = Date.now() + 12 * 60_000 + 30_000;
-    const original = chrome.runtime.sendMessage.bind(chrome.runtime);
-    chrome.runtime.sendMessage = (message, callback) => {
-      if (message && message.type === 'ANALYZE_REPOSITORY') {
-        window.__rrCalls.push({ ...message });
-        const response = {
-          type: 'ANALYSIS_ERROR',
-          repoId: 'github:AbdurRahmanKhan000/arkDrop',
-          code: 'RATE_LIMITED',
-          message: 'GitHub API rate limit reached.',
-          detail: null,
-          status: 403,
-          rateLimit: {
-            limit: 60, remaining: 0, resetAtMs,
-            retryAfterMs: null, retryAtMs: null, source: 'x-ratelimit-* headers',
-          },
-          hasCachedReport: cached,
-        };
-        if (typeof callback === 'function') {
-          setTimeout(() => callback(response), 0);
-          return undefined;
-        }
-        return Promise.resolve(response);
-      }
-      return original(message, callback);
+    // Batch 9 port protocol: answer ANALYZE over a fake port
+    // with exactly the ANALYSIS_ERROR shape background.ts sends.
+    chrome.runtime.connect = () => {
+      let listener = null;
+      return {
+        name: 'reporadar-analysis',
+        onMessage: { addListener: (fn) => { listener = fn; } },
+        onDisconnect: { addListener: () => undefined },
+        disconnect: () => undefined,
+        postMessage: (message) => {
+          if (message?.type !== 'ANALYZE_REPOSITORY') return;
+          window.__rrCalls.push({ ...message });
+          const response = {
+            type: 'ANALYSIS_ERROR',
+            requestId: message.requestId,
+            repoId: 'github:AbdurRahmanKhan000/arkDrop',
+            code: 'RATE_LIMITED',
+            message: 'GitHub API rate limit reached.',
+            detail: null,
+            status: 403,
+            rateLimit: {
+              limit: 60, remaining: 0, resetAtMs,
+              retryAfterMs: null, retryAtMs: null, source: 'x-ratelimit-* headers',
+            },
+            hasCachedReport: cached,
+          };
+          setTimeout(() => listener?.(response), 0);
+        },
+      };
     };
   }, hasCachedReport);
   await panel.goto(`chrome-extension://${extId}/sidepanel.html`);

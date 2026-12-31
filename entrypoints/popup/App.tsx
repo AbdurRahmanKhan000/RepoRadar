@@ -11,7 +11,13 @@ import {
   SavedReposStore,
   type SavedRepoEntry,
 } from '../../src/storage/saved-repos';
-import { LAST_REPO_STORAGE_KEY, type LastRepoRecord } from '../../src/messaging/messages';
+import {
+  LAST_REPO_STORAGE_KEY,
+  isLastRepoRecord,
+  isMessageOfType,
+  type LastRepoRecord,
+} from '../../src/messaging/messages';
+import { confidenceLabel, formatDateTimeFull } from '../../src/shared/format';
 import './App.css';
 
 /** chrome.storage.local behind the KeyValueStore interface the
@@ -27,10 +33,6 @@ type ScoreState =
   | { status: 'ready'; report: RepositoryReport; fetchedAt: string; stale: boolean }
   | { status: 'not-cached' }
   | { status: 'unavailable' };
-
-function confidenceLabel(confidence: RepositoryReport['confidence']): string {
-  return confidence === 'high' ? 'High confidence' : confidence === 'medium' ? 'Medium confidence' : 'Low confidence';
-}
 
 function App() {
   const { resolved: theme, toggle: toggleTheme } = useTheme();
@@ -48,14 +50,17 @@ function App() {
 
   useEffect(() => {
     void browser.storage.local.get(LAST_REPO_STORAGE_KEY).then((result) => {
-      const record = result[LAST_REPO_STORAGE_KEY] as LastRepoRecord | undefined;
-      if (record) setLastRepo(record);
+      const record = result[LAST_REPO_STORAGE_KEY];
+      if (isLastRepoRecord(record)) setLastRepo(record);
     });
     const store = new SavedReposStore(chromeLocalStore);
     void store.load().then(setSavedRepos).catch(() => undefined);
-    const onStorage = (changes: Record<string, { newValue?: unknown }>) => {
+    const onStorage = (
+      changes: Record<string, { newValue?: unknown; oldValue?: unknown }>,
+    ) => {
       const change = changes[LAST_REPO_STORAGE_KEY];
-      if (change?.newValue) setLastRepo(change.newValue as LastRepoRecord);
+      if (change && isLastRepoRecord(change.newValue)) setLastRepo(change.newValue);
+      else if (change && change.oldValue !== undefined) setLastRepo(null);
       if (changes[SAVED_REPOS_STORAGE_KEY]) {
         void store.load().then(setSavedRepos).catch(() => undefined);
       }
@@ -78,10 +83,8 @@ function App() {
       .sendMessage({ type: 'GET_CACHED_REPORT_SUMMARY', owner: lastRepo.owner, repo: lastRepo.repo })
       .then((response: unknown) => {
         if (cancelled) return;
-        const res = response as
-          | { type: 'CACHED_REPORT_SUMMARY'; overview: OverviewResult | null; report: RepositoryReport | null }
-          | undefined;
-        if (res?.type === 'CACHED_REPORT_SUMMARY' && res.overview && res.report) {
+        const res = isMessageOfType(response, 'CACHED_REPORT_SUMMARY') ? response : undefined;
+        if (res && res.overview && res.report) {
           setScore({
             status: 'ready',
             report: res.report,
@@ -89,7 +92,7 @@ function App() {
             stale: res.overview.stale,
           });
           setAnalysis({ overview: res.overview, report: res.report });
-        } else if (res?.type === 'CACHED_REPORT_SUMMARY') {
+        } else if (res) {
           setScore({ status: 'not-cached' });
         } else {
           setScore({ status: 'unavailable' });
@@ -210,7 +213,7 @@ function App() {
               <span className="dot" aria-hidden="true" />
               {lastRepo.owner}/{lastRepo.repo}
             </p>
-            <p className="muted">Detected {new Date(lastRepo.detectedAt).toLocaleString()}.</p>
+            <p className="muted">Detected {formatDateTimeFull(lastRepo.detectedAt)}.</p>
             {score.status === 'loading' && (
               <p className="muted small" aria-busy="true">Loading latest score…</p>
             )}
@@ -222,7 +225,7 @@ function App() {
             {score.status === 'ready' && (
               <p className="score-summary" aria-label="Latest health score summary">
                 <span className="muted small">
-                  Cached score · fetched {new Date(score.fetchedAt).toLocaleString()}
+                  Cached score · fetched {formatDateTimeFull(score.fetchedAt)}
                   {score.stale ? ' (stale)' : ''} — opening the popup used no GitHub requests.
                 </span>
                 <br />

@@ -833,3 +833,69 @@
   margin: 0;
   overflow-wrap: anywhere;
 }
+
+/* Batch 9 — messy-data / narrow-panel guards */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.sidepanel {
+  overflow-wrap: anywhere;
+}
+
+.sidepanel-header {
+  flex-wrap: wrap;
+}
+
+.card h2 {
+  font-size: var(--text-lg);
+}
+
+.verdict-card .verdict-label {
+  font-size: 22px;
+}
+
+.score-provisional {
+  font-size: var(--text-xl);
+  font-weight: 700;
+  margin: 0 0 var(--space-2);
+}
+
+.metrics {
+  grid-template-columns: repeat(auto-fit, minmax(64px, 1fr));
+}
+
+.activity-chart,
+.language-donut {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.description,
+.evidence li,
+.vuln-item,
+.obs li,
+.verdict-reason {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 340px) {
+  .sidepanel {
+    padding: var(--space-2);
+  }
+  .score-gauge {
+    width: 150px;
+    height: 150px;
+  }
+  .cat-row {
+    grid-template-columns: minmax(0, 1fr) 36px;
+  }
+  .cat-row .lang-bar {
+    display: none;
+  }
+}

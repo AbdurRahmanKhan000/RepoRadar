@@ -105,13 +105,18 @@ await sw.evaluate((now) => {
 const panel = await context.newPage();
 watch(panel);
 await panel.addInitScript(() => {
-  const original = chrome.runtime.sendMessage.bind(chrome.runtime);
-  chrome.runtime.sendMessage = (message, callback) => {
-    const promise = original(message, callback);
-    if (message?.type === 'ANALYZE_REPOSITORY' && promise?.then) {
-      promise.then((res) => { window.__rrAnalysis = res; });
-    }
-    return promise;
+  // Batch 9: analysis streams over a port; tap it to capture
+  // the final ANALYSIS_COMPLETE message.
+  const originalConnect = chrome.runtime.connect.bind(chrome.runtime);
+  chrome.runtime.connect = (...args) => {
+    const port = originalConnect(...args);
+    const add = port.onMessage.addListener.bind(port.onMessage);
+    port.onMessage.addListener = (fn) =>
+      add((msg) => {
+        if (msg?.type === 'ANALYSIS_COMPLETE') window.__rrAnalysis = msg;
+        fn(msg);
+      });
+    return port;
   };
 });
 await panel.goto(`chrome-extension://${extId}/sidepanel.html`);
@@ -121,7 +126,14 @@ check('evidence section no longer hardcodes 1.0.0', !text.includes('Score model\
 check('coverage 91.4% (6 of 7 docs signals missing)', text.includes('91.4%'));
 check('docs category shows partial mean 100', /Documentation & hygiene — partial/.test(text));
 
-const captured = await panel.evaluate(() => window.__rrAnalysis);
+// Batch 9: ANALYSIS_COMPLETE arrives after the core stage;
+// wait for the port tap to capture it.
+let captured;
+for (let i = 0; i < 40; i++) {
+  captured = await panel.evaluate(() => window.__rrAnalysis);
+  if (captured) break;
+  await panel.waitForTimeout(250);
+}
 check('captured a real ANALYSIS_COMPLETE response', captured?.type === 'ANALYSIS_COMPLETE');
 const report = captured.report;
 check('report carries model 1.1.0', report.scoreModelVersion === '1.1.0');

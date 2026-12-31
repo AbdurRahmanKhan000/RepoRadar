@@ -21,6 +21,7 @@ export default defineConfig({
     // either — only package names + versions being checked.
     host_permissions: [
       'https://github.com/*',
+      'https://www.github.com/*',
       'https://api.github.com/*',
       'https://api.osv.dev/*',
       'https://api.deps.dev/*',

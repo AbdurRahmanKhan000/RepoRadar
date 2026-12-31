@@ -118,47 +118,63 @@ await popup.close();
 const panel = await context.newPage();
 watch(panel);
 await panel.addInitScript(() => {
-  const original = chrome.runtime.sendMessage.bind(chrome.runtime);
-  chrome.runtime.sendMessage = (message, callback) => {
-    const promise = original(message, callback);
-    if (message?.type === 'ANALYZE_REPOSITORY' && promise?.then) {
-      promise.then((res) => { window.__rrAnalysis = res; });
-    }
-    return promise;
+  // Batch 9: analysis streams over a port; tap it to capture
+  // the final ANALYSIS_COMPLETE message.
+  const originalConnect = chrome.runtime.connect.bind(chrome.runtime);
+  chrome.runtime.connect = (...args) => {
+    const port = originalConnect(...args);
+    const add = port.onMessage.addListener.bind(port.onMessage);
+    port.onMessage.addListener = (fn) =>
+      add((msg) => {
+        if (msg?.type === 'ANALYSIS_COMPLETE') window.__rrAnalysis = msg;
+        fn(msg);
+      });
+    return port;
   };
 });
 await panel.goto(`chrome-extension://${extId}/sidepanel.html`);
 text = await waitForText(panel, 'Trajectory');
 check('panel renders from fresh cache', /Use it|Use with caution|Stay away|Not enough data/.test(text));
-const captured = await panel.evaluate(() => window.__rrAnalysis);
+// Batch 9: ANALYSIS_COMPLETE arrives after the core stage;
+// wait for the port tap to capture it.
+let captured;
+for (let i = 0; i < 40; i++) {
+  captured = await panel.evaluate(() => window.__rrAnalysis);
+  if (captured) break;
+  await panel.waitForTimeout(250);
+}
 check('captured a real ANALYSIS_COMPLETE response', captured?.type === 'ANALYSIS_COMPLETE');
 await panel.close();
 
 const deferredPanel = await context.newPage();
 watch(deferredPanel);
 await deferredPanel.addInitScript((response) => {
-  const original = chrome.runtime.sendMessage.bind(chrome.runtime);
-  chrome.runtime.sendMessage = (message, callback) => {
-    if (message?.type === 'ANALYZE_REPOSITORY') {
-      const res = JSON.parse(JSON.stringify(response));
-      res.trajectory = {
-        ...res.trajectory, status: 'unknown', classification: 'unknown', deferred: true,
-      };
-      res.supplyChain = {
-        ...res.supplyChain, status: 'unknown', deferred: true, riskScore: null, riskLabel: null,
-        error: {
-          code: 'RATE_LIMITED',
-          message: 'Supply-chain check deferred to save GitHub budget — refresh later.',
-          status: null, detail: null, rateLimit: null,
-        },
-      };
-      if (typeof callback === 'function') {
-        setTimeout(() => callback(res), 0);
-        return undefined;
-      }
-      return Promise.resolve(res);
-    }
-    return original(message, callback);
+  // Batch 9 port protocol: answer ANALYZE over a fake port.
+  chrome.runtime.connect = () => {
+    let listener = null;
+    return {
+      name: 'reporadar-analysis',
+      onMessage: { addListener: (fn) => { listener = fn; } },
+      onDisconnect: { addListener: () => undefined },
+      disconnect: () => undefined,
+      postMessage: (message) => {
+        if (message?.type !== 'ANALYZE_REPOSITORY') return;
+        const res = JSON.parse(JSON.stringify(response));
+        res.requestId = message.requestId;
+        res.trajectory = {
+          ...res.trajectory, status: 'unknown', classification: 'unknown', deferred: true,
+        };
+        res.supplyChain = {
+          ...res.supplyChain, status: 'unknown', deferred: true, riskScore: null, riskLabel: null,
+          error: {
+            code: 'RATE_LIMITED',
+            message: 'Supply-chain check deferred to save GitHub budget — refresh later.',
+            status: null, detail: null, rateLimit: null,
+          },
+        };
+        setTimeout(() => listener?.(res), 0);
+      },
+    };
   };
 }, captured);
 await deferredPanel.goto(`chrome-extension://${extId}/sidepanel.html`);

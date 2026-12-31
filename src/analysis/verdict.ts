@@ -100,6 +100,13 @@ export type SupplyChainVerdictInput = {
    *  away on its own. */
   devCriticalCount?: number;
   devHighCount?: number;
+  /** Possible (range-minimum) critical/high findings in dev
+   *  dependencies: the reason must carry BOTH qualifiers —
+   *  "possible, range allows it" and "development only"
+   *  (owner arkDrop screenshot, Batch 9). When these are set,
+   *  devCriticalCount/devHighCount count confirmed dev only. */
+  devPossibleCriticalCount?: number;
+  devPossibleHighCount?: number;
   totalVulnerabilities: number;
   depsScanned: number;
   /** Dependencies actually checked against OSV. */
@@ -180,6 +187,8 @@ export function buildVerdict(input: VerdictInput): Verdict {
   const possibleCritical = sc?.possibleCriticalCount ?? 0;
   const possibleHigh = sc?.possibleHighCount ?? 0;
   const devCritical = sc?.devCriticalCount ?? 0;
+  const devPossibleCritical = sc?.devPossibleCriticalCount ?? 0;
+  const devPossibleHigh = sc?.devPossibleHighCount ?? 0;
   const devHigh = sc?.devHighCount ?? 0;
   const score = input.overallScore;
   const scoreRaw = input.overallScoreRaw ?? input.overallScore;
@@ -235,6 +244,12 @@ export function buildVerdict(input: VerdictInput): Verdict {
     if (devCritical >= 1) {
       reasons.push({
         text: `${devCritical} critical ${devCritical === 1 ? 'vulnerability' : 'vulnerabilities'} in development dependencies — they do not ship with the product, but can affect the build environment.`,
+        evidenceKey: 'supplyChain',
+      });
+    }
+    if (devPossibleCritical >= 1) {
+      reasons.push({
+        text: `${devPossibleCritical} critical ${devPossibleCritical === 1 ? 'vulnerability may affect' : 'vulnerabilities may affect'} its development dependencies — possible only: the declared version range allows a vulnerable version and the installed version was not confirmed; development dependencies do not ship with the product.`,
         evidenceKey: 'supplyChain',
       });
     }
@@ -347,6 +362,18 @@ export function buildVerdict(input: VerdictInput): Verdict {
       evidenceKey: 'supplyChain',
     });
   }
+  if (devPossibleCritical >= 1) {
+    cautionReasons.push({
+      text: `${devPossibleCritical} critical ${devPossibleCritical === 1 ? 'vulnerability may affect' : 'vulnerabilities may affect'} its development dependencies — possible only: the declared version range allows a vulnerable version and the installed version was not confirmed; development dependencies do not ship with the product.`,
+      evidenceKey: 'supplyChain',
+    });
+  }
+  if (devPossibleHigh >= 1) {
+    cautionReasons.push({
+      text: `${devPossibleHigh} high-severity ${devPossibleHigh === 1 ? 'vulnerability may affect' : 'vulnerabilities may affect'} its development dependencies — possible only: the declared version range allows a vulnerable version and the installed version was not confirmed; development dependencies do not ship with the product.`,
+      evidenceKey: 'supplyChain',
+    });
+  }
   if (sc?.status === 'partial') {
     cautionReasons.push({
       text: 'Part of the supply-chain check could not be completed — a dependency manifest could not be read, so dependency risk is only partly known.',
@@ -451,6 +478,8 @@ export function buildVerdict(input: VerdictInput): Verdict {
     high === 0 &&
     possibleCritical === 0 &&
     possibleHigh === 0 &&
+    devPossibleCritical === 0 &&
+    devPossibleHigh === 0 &&
     devCritical === 0 &&
     devHigh === 0 &&
     sc !== null &&

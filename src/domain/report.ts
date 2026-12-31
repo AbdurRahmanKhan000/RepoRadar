@@ -79,3 +79,19 @@ export interface RepositoryReport {
   /** True when any part of the underlying data is stale cached data. */
   stale: boolean;
 }
+
+/** Batch 9 — measured stage timings for one analysis, so load
+ *  time is diagnosed with numbers, not guesses. Each value is
+ *  wall-clock ms spent in that stage; null when the stage did
+ *  not run (e.g. served entirely from cache). */
+export interface AnalysisStageTimings {
+  cacheMs: number | null;
+  overviewMs: number | null;
+  coreMs: number | null;
+  trajectoryMs: number | null;
+  supplyChainMs: number | null;
+  totalMs: number | null;
+}
+
+/** Progressive-analysis stages (Batch 9). */
+export type AnalysisStage = 'cached' | 'core' | 'trajectory' | 'supplyChain' | 'complete';

@@ -80,6 +80,16 @@ export interface TrajectoryResult {
    *  deferred to save GitHub request budget (Batch 3) — the
    *  trend is unknown, never zero, and the UI says why. */
   deferred?: boolean;
+  /** Batch 9 progressive rendering: the stats fetch is still
+   *  in flight. Status/classification stay 'unknown' and the
+   *  verdict withholds "Use it" until this resolves. */
+  pending?: boolean;
+  /** Final HTTP status from the stats endpoint when it did not
+   *  produce data (202 still computing, 204 no content, ...),
+   *  for diagnostics. Null/absent when data arrived. */
+  statsStatus?: number | null;
+  /** How many stats attempts were made (1 + 202 retries). */
+  statsAttempts?: number;
   /** 'unknown' when the stats endpoint was unavailable; the other
    *  classifications are only set when data was actually measured. */
   classification: TrajectoryClassification;

@@ -311,6 +311,9 @@ describe('RepositoryService.getReport', () => {
     expect(trajectory.status).toBe('unknown');
     expect(trajectory.classification).toBe('unknown');
     expect(readBack.commitActivity).toBeNull();
-    expect(readBack.errors).toEqual({});
+    // Batch 9: a fresh cached activity with no commit-activity
+    // sample retries the stats fetch instead of serving
+    // "unknown" from cache; the failure is recorded honestly.
+    expect(readBack.errors.commitActivity?.message).toBe('stats unreachable');
   });
 });

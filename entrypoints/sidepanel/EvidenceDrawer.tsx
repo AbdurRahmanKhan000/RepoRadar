@@ -11,24 +11,8 @@ import { useEffect, useRef } from 'react';
 import { SIGNAL_SOURCES } from '../../src/analysis/scoring';
 import type { CategoryScore } from '../../src/domain/report';
 import type { EvidenceItem } from '../../src/domain/repository';
+import { formatDateTimeFull, formatEvidenceValue } from '../../src/shared/format';
 import { formulaFor } from '../../src/shared/signal-formulas';
-
-function formatValue(value: number | string | boolean | null): string {
-  if (value === null) return 'Unknown';
-  if (typeof value === 'boolean') return value ? 'Yes' : 'No';
-  if (typeof value === 'number') return Number.isInteger(value) ? String(value) : value.toFixed(3);
-  return value;
-}
-
-function formatObservedAt(iso: string): string {
-  return new Date(iso).toLocaleString(undefined, {
-    year: 'numeric',
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-}
 
 export interface EvidenceDrawerProps {
   category: CategoryScore;
@@ -39,11 +23,32 @@ export interface EvidenceDrawerProps {
 
 export function EvidenceDrawer({ category, evidence, onClose }: EvidenceDrawerProps) {
   const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const drawerRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
     closeButtonRef.current?.focus();
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
+      if (event.key === 'Escape') {
+        onClose();
+        return;
+      }
+      // Focus trap (Batch 9): aria-modal promises the panel
+      // behind is inert, so Tab must cycle inside the drawer.
+      if (event.key !== 'Tab' || !drawerRef.current) return;
+      const focusable = drawerRef.current.querySelectorAll<HTMLElement>(
+        'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
+      );
+      const items = [...focusable].filter((el) => !el.hasAttribute('disabled'));
+      if (items.length === 0) return;
+      const first = items[0] as HTMLElement;
+      const last = items[items.length - 1] as HTMLElement;
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
@@ -59,6 +64,7 @@ export function EvidenceDrawer({ category, evidence, onClose }: EvidenceDrawerPr
   return (
     <div className="drawer-backdrop" onClick={onClose}>
       <aside
+        ref={drawerRef}
         className="drawer"
         role="dialog"
         aria-modal="true"
@@ -98,7 +104,7 @@ export function EvidenceDrawer({ category, evidence, onClose }: EvidenceDrawerPr
                 <dl className="drawer-evidence">
                   <div>
                     <dt>Value</dt>
-                    <dd>{formatValue(signal.value)}</dd>
+                    <dd>{formatEvidenceValue(signal.value)}</dd>
                   </div>
                   <div>
                     <dt>Source</dt>
@@ -106,7 +112,7 @@ export function EvidenceDrawer({ category, evidence, onClose }: EvidenceDrawerPr
                   </div>
                   <div>
                     <dt>Observed</dt>
-                    <dd>{item ? formatObservedAt(item.observedAt) : 'Unknown'}</dd>
+                    <dd>{item ? formatDateTimeFull(item.observedAt) : 'Unknown'}</dd>
                   </div>
                   {item?.window && (
                     <div>

@@ -135,6 +135,10 @@ export interface SupplyChainData {
    *  the score stays null, and the UI says "refresh later"
    *  instead of implying the check ran and failed. */
   deferred?: boolean;
+  /** Batch 9 progressive rendering: the check is still in
+   *  flight. Status stays 'unknown' (never clean) and the
+   *  verdict withholds "Use it" until this resolves. */
+  pending?: boolean;
   /** Latest GitHub rate-limit state observed during the check,
    *  so the panel's budget line reflects the last spend, not
    *  the first (Batch 3). Absent on older cached entries. */

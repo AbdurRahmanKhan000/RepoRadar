@@ -102,6 +102,19 @@ export type ActivityEndpoint =
   | 'ci'
   | 'commitActivity';
 
+/** Endpoint -> sample type, so activity results are keyed by
+ *  endpoint instead of positional index casts (Batch 9). */
+export interface ActivitySampleMap {
+  contributors: ContributorSample[] | null;
+  commits: CommitSample[] | null;
+  releases: ReleaseSample[] | null;
+  issues: IssueSample[] | null;
+  pulls: PullSample[] | null;
+  communityProfile: CommunityProfileSample | null;
+  ci: boolean | null;
+  commitActivity: CommitActivitySample[] | null;
+}
+
 export interface ActivityData {
   contributors: ContributorSample[] | null;
   commits: CommitSample[] | null;

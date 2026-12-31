@@ -18,9 +18,14 @@ import { buildReport } from '../analysis/scoring';
 import { analyzeTrajectory, type TrajectoryResult } from '../analysis/trajectory';
 import { buildVerdict, type Verdict } from '../analysis/verdict';
 import { daysSince, daysSinceLatestRelease, median } from '../analysis/metrics';
-import { emptyActivityData, type ActivityData, type ActivityEndpoint } from '../domain/activity';
+import {
+  emptyActivityData,
+  type ActivityData,
+  type ActivityEndpoint,
+  type ActivitySampleMap,
+} from '../domain/activity';
 import { normalizeActivityData } from '../domain/activity';
-import type { RepositoryReport } from '../domain/report';
+import type { AnalysisStage, AnalysisStageTimings, RepositoryReport } from '../domain/report';
 import {
   ProviderError,
   formatLanguagePercent,
@@ -104,6 +109,13 @@ export interface GetReportOptions extends GetOverviewOptions {
   /** Epoch ms the report is scored "as of". Defaults to Date.now().
    *  Tests pass a fixed time so reports are deterministic. */
   nowMs?: number;
+  /** Batch 9 progressive rendering: called with a renderable
+   *  result as each stage lands (cached -> core -> trajectory /
+   *  supplyChain -> complete). Core carries the score with the
+   *  secondary sections pending; the verdict is recomputed at
+   *  every stage and never claims "Use it" while a section is
+   *  pending. A throwing callback never fails the analysis. */
+  onStage?: (stage: AnalysisStage, result: ReportResult) => void;
 }
 
 export interface ReportResult {
@@ -125,6 +137,8 @@ export interface ReportResult {
    *  "Stay away" / "Not enough data"), a deterministic function
    *  of the report + trajectory + supply chain. */
   verdict: Verdict;
+  /** Measured stage timings (Batch 9 diagnostics). */
+  timings: AnalysisStageTimings;
 }
 
 export class RepositoryService {
@@ -150,8 +164,10 @@ export class RepositoryService {
     // Always read the cache first, even on force-refresh: the
     // cached copy is the fallback when the live request fails.
     // Force-refresh only skips the "fresh enough" shortcut below.
-    const rawCachedRepo = await this.cache.getWithTtl<RepositoryFacts>(repoKey, CORE_TTL_MS);
-    const rawCachedLang = await this.cache.getWithTtl<LanguageBreakdown>(langKey, LANGUAGES_TTL_MS);
+    const [rawCachedRepo, rawCachedLang] = await Promise.all([
+      this.cache.getWithTtl<RepositoryFacts>(repoKey, CORE_TTL_MS),
+      this.cache.getWithTtl<LanguageBreakdown>(langKey, LANGUAGES_TTL_MS),
+    ]);
     // Cached values are untrusted (Batch 8): validate/repair
     // counts, dates, canonical identity, watchers provenance and
     // language percentages; an unrepairable entry is no cache.
@@ -334,15 +350,43 @@ export class RepositoryService {
    * is cache-only and always costs 0.
    */
   async getReport(ref: RepoRef, options: GetReportOptions = {}): Promise<ReportResult> {
+    const startedAt = Date.now();
+    const timings: AnalysisStageTimings = {
+      cacheMs: null,
+      overviewMs: null,
+      coreMs: null,
+      trajectoryMs: null,
+      supplyChainMs: null,
+      totalMs: null,
+    };
+    const emit = (stage: AnalysisStage, result: ReportResult) => {
+      try {
+        options.onStage?.(stage, result);
+      } catch {
+        // A broken progress listener never fails the analysis.
+      }
+    };
+
+    // Cache-first paint (Batch 9): if a previous analysis is
+    // cached, emit it immediately so the panel shows a score in
+    // milliseconds while fresh data loads behind it. Zero
+    // network; the live stages below replace it as they land.
+    if (options.onStage) {
+      const cacheStarted = Date.now();
+      const cached = await this.buildCachedResult(ref, options.nowMs ?? Date.now(), timings);
+      timings.cacheMs = Date.now() - cacheStarted;
+      if (cached) emit('cached', cached);
+    }
+
+    const overviewStarted = Date.now();
     const overview = await this.getOverview(ref, options);
+    timings.overviewMs = Date.now() - overviewStarted;
     const nowMs = options.nowMs ?? Date.now();
 
-    // Budget-aware scheduling (Batch 3): stages run in order —
-    // core activity, then trajectory, then supply chain — and
-    // each stage sees the latest reported remaining budget.
-    // When the overview already hit the rate limit (stale facts
-    // + live RATE_LIMITED) or reports an exhausted window, no
-    // live secondary/core fetch is fired at all.
+    // Budget-aware scheduling (Batch 3): core activity first,
+    // then the secondary stages. When the overview already hit
+    // the rate limit or reports an exhausted window, no live
+    // secondary/core fetch is fired at all.
     const budget: BudgetState = {
       remaining: overview.rateLimit?.remaining ?? null,
       limited:
@@ -352,42 +396,219 @@ export class RepositoryService {
           overview.rateLimit.remaining <= 0),
       rateLimit: overview.rateLimit,
     };
-
-    // Activity/supply-chain fetch and cache under the canonical
-    // API identity, not the URL spelling that was opened.
     const canonicalRef: RepoRef = {
       ...ref,
       owner: overview.facts.owner,
       repo: overview.facts.name,
     };
-    const { activity, deferredTrajectory } = await this.getActivity(canonicalRef, options, budget);
-    const supplyChain = await this.getSupplyChain(canonicalRef, options, nowMs, budget);
 
-    const report = buildReport(overview.facts, activity, {
+    const report = () =>
+      buildReport(overview.facts, activity, {
+        nowMs,
+        evidence: overview.evidence,
+        stale: overview.stale,
+      });
+    const makeResult = (
+      trajectory: TrajectoryResult,
+      supplyChain: SupplyChainData,
+    ): ReportResult => {
+      const scored = report();
+      return {
+        overview: { ...overview, rateLimit: budget.rateLimit },
+        report: scored,
+        activity,
+        activityErrors: activity.errors,
+        trajectory,
+        supplyChain,
+        verdict: buildVerdict(
+          verdictInput(overview.facts, activity, scored, supplyChain, trajectory, nowMs),
+        ),
+        timings: { ...timings, totalMs: Date.now() - startedAt },
+      };
+    };
+
+    // --- Core stage: overview + 7 activity endpoints. This is
+    // the first renderable score; trajectory and supply chain
+    // are pending placeholders (unknown, never clean), so the
+    // core verdict can be caution/stay-away but never "Use it".
+    const coreStarted = Date.now();
+    const core = await this.getCoreActivity(canonicalRef, options, budget);
+    timings.coreMs = Date.now() - coreStarted;
+    let activity = core.activity;
+    let trajectory: TrajectoryResult = {
+      ...analyzeTrajectory(activity.commitActivity, activity.releases, nowMs, {
+        releasesTruncated: activity.truncated.releases,
+      }),
+      pending: true,
+    };
+    let supplyChain: SupplyChainData = core.cachedSupplyChain
+      ? { ...core.cachedSupplyChain, pending: true }
+      : pendingSupplyChain(nowMs);
+    emit('core', makeResult(trajectory, supplyChain));
+
+    // --- Secondary stages, concurrent (Batch 9): trajectory
+    // (stats retries included) no longer blocks supply chain or
+    // vice versa, and neither blocks the core score above.
+    // Budget gates are decided once, from the post-core
+    // remaining, reserving for both: trajectory needs
+    // TRAJECTORY_MIN_REMAINING, supply chain
+    // SUPPLY_CHAIN_MIN_REMAINING (Batch 3 thresholds unchanged).
+    const trajectoryAllowed =
+      !budget.limited &&
+      (budget.remaining === null || budget.remaining >= TRAJECTORY_MIN_REMAINING);
+    const supplyAllowed =
+      !budget.limited &&
+      (budget.remaining === null || budget.remaining >= SUPPLY_CHAIN_MIN_REMAINING);
+
+    const trajectoryTask = (async (): Promise<void> => {
+      const stageStarted = Date.now();
+      const part =
+        core.freshCache && core.cachedActivity?.commitActivity !== null && core.cachedActivity
+          ? core.parts.commitActivity
+          : trajectoryAllowed
+            ? await this.fetchCommitActivityPart(canonicalRef, budget)
+            : deferredPart('commitActivity', 'Trajectory', budget);
+      activity = assembleActivity(
+        { ...core.parts, commitActivity: part },
+        core.cachedActivity,
+      );
+      trajectory = analyzeTrajectory(activity.commitActivity, activity.releases, nowMs, {
+        releasesTruncated: activity.truncated.releases,
+      });
+      if (!trajectoryAllowed && activity.commitActivity === null) {
+        trajectory.deferred = true;
+      }
+      if (part.diagnostics) {
+        trajectory.statsStatus = part.diagnostics.status;
+        trajectory.statsAttempts = part.diagnostics.attempts;
+      }
+      timings.trajectoryMs = Date.now() - stageStarted;
+      // Cache the merged activity when the CORE endpoints all
+      // succeeded. A null commit-activity sample (202 still
+      // computing) is cached with the core data, but the
+      // trajectory stage re-fetches stats whenever the cached
+      // sample is null — previously the null was served as
+      // fresh for 45 minutes and never retried (owner:
+      // trajectory unknown on 3/3 repos, Batch 9).
+      const complete = CORE_ENDPOINTS.every(
+        (endpoint) => core.parts[endpoint].error === null,
+      );
+      if (complete) {
+        await this.cache.set(core.activityKey, {
+          value: activity,
+          fetchedAt: activity.fetchedAt,
+          etag: null,
+        });
+      }
+      emit('trajectory', makeResult(trajectory, supplyChain));
+    })();
+
+    const supplyTask = (async (): Promise<void> => {
+      const stageStarted = Date.now();
+      // getSupplyChain re-checks the budget gate itself; pass a
+      // snapshot so the concurrent trajectory spend cannot
+      // retroactively defer a stage already admitted. Its own
+      // manifest fetches still stop at an exhausted window.
+      const supplyBudget: BudgetState = { ...budget };
+      supplyChain = supplyAllowed || core.cachedSupplyChain
+        ? await this.getSupplyChain(canonicalRef, options, nowMs, supplyBudget)
+        : await this.getSupplyChain(canonicalRef, options, nowMs, budget);
+      budget.rateLimit = mergeLatestRateLimit(budget.rateLimit, supplyBudget.rateLimit);
+      budget.remaining = budget.rateLimit?.remaining ?? budget.remaining;
+      if (budget.remaining !== null && budget.remaining <= 0) budget.limited = true;
+      timings.supplyChainMs = Date.now() - stageStarted;
+      emit('supplyChain', makeResult(trajectory, supplyChain));
+    })();
+
+    await Promise.all([trajectoryTask, supplyTask]);
+    timings.totalMs = Date.now() - startedAt;
+    const final = makeResult(trajectory, supplyChain);
+    emit('complete', final);
+    return final;
+  }
+
+  /** Build a renderable result purely from cache (Batch 9
+   *  cache-first paint). Null when no cached repository +
+   *  activity exist — a score without activity would mislead.
+   *  Supply chain may be absent: it renders pending. */
+  private async buildCachedResult(
+    ref: RepoRef,
+    nowMs: number,
+    timings: AnalysisStageTimings,
+  ): Promise<ReportResult | null> {
+    const [rawRepo, rawLang, rawActivity, rawSupply] = await Promise.all([
+      this.cache.getWithTtl<RepositoryFacts>(
+        cacheKeyForRepo(ref.platform, ref.owner, ref.repo),
+        CORE_TTL_MS,
+      ),
+      this.cache.getWithTtl<LanguageBreakdown>(
+        cacheKeyForLanguages(ref.platform, ref.owner, ref.repo),
+        LANGUAGES_TTL_MS,
+      ),
+      this.cache.getWithTtl<ActivityData>(
+        cacheKeyForActivity(ref.platform, ref.owner, ref.repo),
+        ACTIVITY_TTL_MS,
+      ),
+      this.cache.getWithTtl<SupplyChainData>(
+        cacheKeyForSupplyChain(ref.platform, ref.owner, ref.repo),
+        SUPPLY_CHAIN_TTL_MS,
+      ),
+    ]);
+    const facts = rawRepo ? normalizeCachedFacts(rawRepo.entry.value) : null;
+    if (!rawRepo || !facts) return null;
+    let activityEntry = rawActivity;
+    let supplyEntry = rawSupply;
+    if (!activityEntry && (facts.owner !== ref.owner || facts.name !== ref.repo)) {
+      // Activity/supply are cached under the canonical identity.
+      [activityEntry, supplyEntry] = await Promise.all([
+        this.cache.getWithTtl<ActivityData>(
+          cacheKeyForActivity(ref.platform, facts.owner, facts.name),
+          ACTIVITY_TTL_MS,
+        ),
+        this.cache.getWithTtl<SupplyChainData>(
+          cacheKeyForSupplyChain(ref.platform, facts.owner, facts.name),
+          SUPPLY_CHAIN_TTL_MS,
+        ),
+      ]);
+    }
+    if (!activityEntry) return null;
+    const activity = normalizeActivityData(activityEntry.entry.value);
+    if (activitySampleCount(activity) === 0) return null;
+    const languages = rawLang ? normalizeCachedLanguages(rawLang.entry.value) : null;
+    const stale = rawRepo.stale || activityEntry.stale;
+    const overview = this.buildResult(ref, facts, languages, {
+      fromCache: true,
+      stale,
+      languagesError: null,
+      liveError: null,
+      rateLimit: null,
+    });
+    const report = buildReport(facts, activity, {
       nowMs,
       evidence: overview.evidence,
-      stale: overview.stale,
+      stale,
     });
     const trajectory = analyzeTrajectory(activity.commitActivity, activity.releases, nowMs, {
       releasesTruncated: activity.truncated.releases,
     });
-    if (deferredTrajectory && activity.commitActivity === null) {
-      trajectory.deferred = true;
-    }
-    const verdict = buildVerdict(verdictInput(overview.facts, activity, report, supplyChain, trajectory, nowMs));
-    // The budget line must show the LAST spend, not the first:
-    // overview.rateLimit alone predates up to 14 more requests.
-    const latestOverview: OverviewResult = { ...overview, rateLimit: budget.rateLimit };
+    const supplyChain =
+      supplyEntry && supplyEntry.entry.value?.status !== 'unknown'
+        ? supplyEntry.entry.value
+        : pendingSupplyChain(nowMs);
     return {
-      overview: latestOverview,
+      overview,
       report,
       activity,
       activityErrors: activity.errors,
       trajectory,
       supplyChain,
-      verdict,
+      verdict: buildVerdict(
+        verdictInput(facts, activity, report, supplyChain, trajectory, nowMs),
+      ),
+      timings,
     };
   }
+
 
   /**
    * Cache-only score summary for the popup (Batch 3). Reads
@@ -401,29 +622,31 @@ export class RepositoryService {
     ref: RepoRef,
     nowMs: number = Date.now(),
   ): Promise<{ overview: OverviewResult; report: RepositoryReport } | null> {
-    const rawCachedRepo = await this.cache.getWithTtl<RepositoryFacts>(
-      cacheKeyForRepo(ref.platform, ref.owner, ref.repo),
-      CORE_TTL_MS,
-    );
+    const [rawCachedRepo, rawCachedLang, cachedActivity] = await Promise.all([
+      this.cache.getWithTtl<RepositoryFacts>(
+        cacheKeyForRepo(ref.platform, ref.owner, ref.repo),
+        CORE_TTL_MS,
+      ),
+      this.cache.getWithTtl<LanguageBreakdown>(
+        cacheKeyForLanguages(ref.platform, ref.owner, ref.repo),
+        LANGUAGES_TTL_MS,
+      ),
+      this.cache.getWithTtl<ActivityData>(
+        cacheKeyForActivity(ref.platform, ref.owner, ref.repo),
+        ACTIVITY_TTL_MS,
+      ),
+    ]);
     const sanitizedFacts = rawCachedRepo ? normalizeCachedFacts(rawCachedRepo.entry.value) : null;
     if (!rawCachedRepo || !sanitizedFacts) return null;
     const cachedRepo = {
       ...rawCachedRepo,
       entry: { ...rawCachedRepo.entry, value: sanitizedFacts },
     };
-    const rawCachedLang = await this.cache.getWithTtl<LanguageBreakdown>(
-      cacheKeyForLanguages(ref.platform, ref.owner, ref.repo),
-      LANGUAGES_TTL_MS,
-    );
     const sanitizedLang = rawCachedLang ? normalizeCachedLanguages(rawCachedLang.entry.value) : null;
     const cachedLang =
       rawCachedLang && sanitizedLang
         ? { ...rawCachedLang, entry: { ...rawCachedLang.entry, value: sanitizedLang } }
         : null;
-    const cachedActivity = await this.cache.getWithTtl<ActivityData>(
-      cacheKeyForActivity(ref.platform, ref.owner, ref.repo),
-      ACTIVITY_TTL_MS,
-    );
     const activity = cachedActivity
       ? normalizeActivityData(cachedActivity.entry.value)
       : emptyActivityData(cachedRepo.entry.value.fetchedAt);
@@ -534,205 +757,168 @@ export class RepositoryService {
     return data;
   }
 
-  /** Fetch the activity samples, from cache when fresh, else live.
-   *  Every endpoint is attempted independently and in parallel;
-   *  failures are recorded per endpoint in `errors` and fall back
-   *  to the cached sample when one exists. Only a complete
-   *  success is cached (ACTIVITY_TTL_MS) — a partial/failed
-   *  result never overwrites the previous entry (Batch 2).
-   *  ETags are not used for activity: the combined entry is one
-   *  cache value, and per-endpoint conditional requests would need
-   *  per-endpoint cache entries (a Build 5 storage refinement). */
-  private async getActivity(
+  /** Core activity stage (Batch 9): the 7 scoring endpoints,
+   *  from cache when fresh, else live with a concurrency cap
+   *  and per-launch budget gate. Commit activity (trajectory)
+   *  is NOT here — it runs concurrently with supply chain
+   *  after the core score renders. Results are keyed by
+   *  endpoint; failures fall back per-endpoint to cached
+   *  samples. Also reads the cached supply chain in parallel
+   *  so the core stage can show it while the live check runs. */
+  private async getCoreActivity(
     ref: RepoRef,
     options: GetOverviewOptions,
     budget: BudgetState,
-  ): Promise<{ activity: ActivityData; deferredTrajectory: boolean }> {
+  ): Promise<{
+    activity: ActivityData;
+    parts: ActivityPartMap;
+    cachedActivity: ActivityData | null;
+    cachedSupplyChain: SupplyChainData | null;
+    activityKey: string;
+    /** Core came from a fresh cache entry: a present commit-
+     *  activity sample needs no live stats request. */
+    freshCache: boolean;
+  }> {
     const provider = getProviderForRef(ref);
     const activityKey = cacheKeyForActivity(ref.platform, ref.owner, ref.repo);
-
-    // Always read the cache first (force-refresh included) and
-    // shape-validate it: the cached samples are the per-endpoint
-    // fallback when the live fetch fails. An entry whose every
-    // sample is null is a poisoned failure record from an older
-    // build, not data — drop it rather than serve it as fresh.
-    const cached = await this.cache.getWithTtl<ActivityData>(activityKey, ACTIVITY_TTL_MS);
+    const [cached, cachedSupply] = await Promise.all([
+      this.cache.getWithTtl<ActivityData>(activityKey, ACTIVITY_TTL_MS),
+      this.cache.getWithTtl<SupplyChainData>(
+        cacheKeyForSupplyChain(ref.platform, ref.owner, ref.repo),
+        SUPPLY_CHAIN_TTL_MS,
+      ),
+    ]);
+    const cachedSupplyChain =
+      cachedSupply && cachedSupply.entry.value?.status !== 'unknown'
+        ? cachedSupply.entry.value
+        : null;
     let cachedActivity = cached ? normalizeActivityData(cached.entry.value) : null;
     if (cachedActivity && activitySampleCount(cachedActivity) === 0) {
       await this.cache.remove(activityKey);
       cachedActivity = null;
     }
-    if (!options.forceRefresh && cached && cachedActivity && !cached.stale) {
-      return { activity: cachedActivity, deferredTrajectory: false };
-    }
-
-    type Part = {
-      endpoint: ActivityEndpoint;
-      data: unknown;
-      truncated: boolean;
-      error: ProviderErrorData | null;
-      rateLimit: RateLimitInfo | null;
-    };
-    const deferredPart = (endpoint: ActivityEndpoint, label: string): Part => ({
+    const cachedPart = <K extends ActivityEndpoint>(endpoint: K): ActivityPart<K> => ({
       endpoint,
-      data: null,
-      truncated: false,
-      error: deferredError(label, budget.rateLimit),
-      rateLimit: budget.rateLimit,
+      data: cachedActivity ? sampleOf(cachedActivity, endpoint) : null,
+      truncated:
+        cachedActivity && endpoint in cachedActivity.truncated
+          ? cachedActivity.truncated[endpoint as keyof ActivityData['truncated']]
+          : false,
+      error: null,
+      rateLimit: null,
+    });
+    const allCachedParts = (): ActivityPartMap => ({
+      contributors: cachedPart('contributors'),
+      commits: cachedPart('commits'),
+      releases: cachedPart('releases'),
+      issues: cachedPart('issues'),
+      pulls: cachedPart('pulls'),
+      communityProfile: cachedPart('communityProfile'),
+      ci: cachedPart('ci'),
+      commitActivity: cachedPart('commitActivity'),
     });
 
-    // Window already exhausted: firing live activity fetches
-    // cannot succeed and only delays the honest answer. Serve
-    // the cached samples (labelled by their fetchedAt) or an
-    // all-unknown activity with deferred errors (Batch 3).
-    if (budget.limited) {
-      if (cachedActivity) {
-        return {
-          activity: cachedActivity,
-          deferredTrajectory: cachedActivity.commitActivity === null,
-        };
-      }
-      const activity = emptyActivityData(new Date().toISOString());
-      const labels: Record<ActivityEndpoint, string> = {
-        contributors: 'Contributors',
-        commits: 'Commits',
-        releases: 'Releases',
-        issues: 'Issues',
-        pulls: 'Pull requests',
-        communityProfile: 'Community profile',
-        ci: 'CI presence',
-        commitActivity: 'Trajectory',
+    if (!options.forceRefresh && cached && cachedActivity && !cached.stale) {
+      // Fresh cache: core is instant. Trajectory still runs its
+      // stage (it will read the same cached sample via the
+      // assembled activity and skip the live fetch only when
+      // the sample exists — see fetchCommitActivityPart caller:
+      // a fresh cached sample needs no stats request).
+      const parts = allCachedParts();
+      return {
+        activity: assembleActivity(parts, cachedActivity),
+        parts,
+        cachedActivity,
+        cachedSupplyChain,
+        activityKey,
+        freshCache: true,
       };
-      for (const endpoint of Object.keys(labels) as ActivityEndpoint[]) {
-        activity.errors[endpoint] = deferredError(labels[endpoint], budget.rateLimit);
+    }
+
+    if (budget.limited) {
+      const parts = allCachedParts();
+      if (!cachedActivity) {
+        for (const endpoint of CORE_ENDPOINTS) {
+          parts[endpoint] = deferredPart(endpoint, ENDPOINT_LABELS[endpoint], budget) as never;
+        }
+        parts.commitActivity = deferredPart('commitActivity', 'Trajectory', budget);
       }
-      return { activity, deferredTrajectory: true };
+      return {
+        activity: assembleActivity(parts, cachedActivity),
+        parts,
+        cachedActivity,
+        cachedSupplyChain,
+        activityKey,
+        freshCache: false,
+      };
     }
 
     options.onProgress?.('activity');
     const sinceIso = new Date(Date.now() - 90 * 86_400_000).toISOString();
-
-    // Core activity first, concurrency-capped, with a budget
-    // gate before each launch: once the reported remaining
-    // hits zero (or a rate-limit failure is observed), the
-    // endpoints not yet launched are deferred, not fired.
-    const coreTasks: { endpoint: ActivityEndpoint; label: string; run: () => Promise<Part> }[] = [
-      { endpoint: 'contributors', label: 'Contributors', run: () => this.fetchActivityPart('contributors', () => provider.getContributors(ref)) },
-      { endpoint: 'commits', label: 'Commits', run: () => this.fetchActivityPart('commits', () => provider.getCommits(ref, { sinceIso })) },
-      { endpoint: 'releases', label: 'Releases', run: () => this.fetchActivityPart('releases', () => provider.getReleases(ref)) },
-      { endpoint: 'issues', label: 'Issues', run: () => this.fetchActivityPart('issues', () => provider.getIssues(ref)) },
-      { endpoint: 'pulls', label: 'Pull requests', run: () => this.fetchActivityPart('pulls', () => provider.getPulls(ref)) },
-      { endpoint: 'communityProfile', label: 'Community profile', run: () => this.fetchActivityPart('communityProfile', () => provider.getCommunityProfile(ref)) },
-      { endpoint: 'ci', label: 'CI presence', run: () => this.fetchActivityPart('ci', () => provider.getCiPresence(ref)) },
+    const tasks: { endpoint: ActivityEndpoint; run: () => Promise<ActivityPart> }[] = [
+      { endpoint: 'contributors', run: () => this.fetchActivityPart('contributors', () => provider.getContributors(ref)) },
+      { endpoint: 'commits', run: () => this.fetchActivityPart('commits', () => provider.getCommits(ref, { sinceIso })) },
+      { endpoint: 'releases', run: () => this.fetchActivityPart('releases', () => provider.getReleases(ref)) },
+      { endpoint: 'issues', run: () => this.fetchActivityPart('issues', () => provider.getIssues(ref)) },
+      { endpoint: 'pulls', run: () => this.fetchActivityPart('pulls', () => provider.getPulls(ref)) },
+      { endpoint: 'communityProfile', run: () => this.fetchActivityPart('communityProfile', () => provider.getCommunityProfile(ref)) },
+      { endpoint: 'ci', run: () => this.fetchActivityPart('ci', () => provider.getCiPresence(ref)) },
     ];
-    const coreResults: Part[] = new Array(coreTasks.length) as Part[];
+    const parts = allCachedParts();
     let nextTask = 0;
-    const noteBudget = (part: Part) => {
-      budget.rateLimit = mergeLatestRateLimit(budget.rateLimit, part.rateLimit);
-      budget.remaining = budget.rateLimit?.remaining ?? budget.remaining;
-      if (
-        (budget.remaining !== null && budget.remaining <= 0) ||
-        part.error?.code === 'RATE_LIMITED'
-      ) {
-        budget.limited = true;
-      }
-    };
     const worker = async () => {
-      while (nextTask < coreTasks.length) {
-        const index = nextTask++;
-        const task = coreTasks[index] as (typeof coreTasks)[number];
+      while (nextTask < tasks.length) {
+        const task = tasks[nextTask++] as (typeof tasks)[number];
         if (budget.limited || (budget.remaining !== null && budget.remaining <= 0)) {
-          coreResults[index] = deferredPart(task.endpoint, task.label);
+          parts[task.endpoint] = deferredPart(
+            task.endpoint,
+            ENDPOINT_LABELS[task.endpoint],
+            budget,
+          ) as never;
           continue;
         }
         const part = await task.run();
-        noteBudget(part);
-        coreResults[index] = part;
+        noteBudget(budget, part);
+        parts[task.endpoint] = part as never;
       }
     };
     await Promise.all(
-      Array.from({ length: Math.min(ACTIVITY_CONCURRENCY, coreTasks.length) }, () => worker()),
+      Array.from({ length: Math.min(ACTIVITY_CONCURRENCY, tasks.length) }, () => worker()),
     );
-
-    // Trajectory is secondary: it runs only when enough budget
-    // remains after the core stage (see thresholds). Deferred
-    // keeps any cached sample; with none, the trend is unknown.
-    let commitPart: Part;
-    let deferredTrajectory = false;
-    if (
-      budget.limited ||
-      (budget.remaining !== null && budget.remaining < TRAJECTORY_MIN_REMAINING)
-    ) {
-      deferredTrajectory = true;
-      commitPart = deferredPart('commitActivity', 'Trajectory');
-    } else {
-      commitPart = await this.fetchActivityPart('commitActivity', () =>
-        provider.getCommitActivity(ref),
-      );
-      noteBudget(commitPart);
-    }
-    const results = [...coreResults, commitPart];
-
-    const fetchedAt = new Date().toISOString();
-    const errors = Object.fromEntries(
-      results.filter((r) => r.error).map((r) => [r.endpoint, r.error as ProviderErrorData]),
-    ) as ActivityData['errors'];
-    const failed = results.some((r) => r.error !== null);
-
-    // Per-endpoint fallback: a failed endpoint keeps its cached
-    // sample (labelled by the cached fetchedAt below) instead of
-    // going null; a successful endpoint always replaces it.
-    const pick = <T,>(result: { data: T | null; error: ProviderErrorData | null }, cachedValue: T | null): T | null =>
-      result.error !== null && cachedValue !== null ? cachedValue : result.data;
-    const usedCachedSample =
-      cachedActivity !== null &&
-      results.some((r, i) => r.error !== null && activitySamples(cachedActivity as ActivityData)[i] !== null);
-
-    const activity: ActivityData = {
-      contributors: pick(results[0] as never, cachedActivity?.contributors ?? null) as ActivityData['contributors'],
-      commits: pick(results[1] as never, cachedActivity?.commits ?? null) as ActivityData['commits'],
-      releases: pick(results[2] as never, cachedActivity?.releases ?? null) as ActivityData['releases'],
-      issues: pick(results[3] as never, cachedActivity?.issues ?? null) as ActivityData['issues'],
-      pulls: pick(results[4] as never, cachedActivity?.pulls ?? null) as ActivityData['pulls'],
-      communityProfile: pick(results[5] as never, cachedActivity?.communityProfile ?? null) as ActivityData['communityProfile'],
-      ciWorkflowsPresent: pick(results[6] as never, cachedActivity?.ciWorkflowsPresent ?? null) as ActivityData['ciWorkflowsPresent'],
-      commitActivity: pick(results[7] as never, cachedActivity?.commitActivity ?? null) as ActivityData['commitActivity'],
-      truncated: {
-        contributors: results[0]?.error ? (cachedActivity?.truncated.contributors ?? false) : (results[0]?.truncated ?? false),
-        commits: results[1]?.error ? (cachedActivity?.truncated.commits ?? false) : (results[1]?.truncated ?? false),
-        releases: results[2]?.error ? (cachedActivity?.truncated.releases ?? false) : (results[2]?.truncated ?? false),
-        issues: results[3]?.error ? (cachedActivity?.truncated.issues ?? false) : (results[3]?.truncated ?? false),
-        pulls: results[4]?.error ? (cachedActivity?.truncated.pulls ?? false) : (results[4]?.truncated ?? false),
-      },
-      errors,
-      // When any sample came from the cache, the honest fetch
-      // time is the cached one — never present stale samples as
-      // fetched now.
-      fetchedAt: usedCachedSample && cachedActivity ? cachedActivity.fetchedAt : fetchedAt,
+    return {
+      activity: assembleActivity(parts, cachedActivity),
+      parts,
+      cachedActivity,
+      cachedSupplyChain,
+      activityKey,
+      freshCache: false,
     };
+  }
 
-    // Cache only a complete success. A partial, failed or
-    // deferred result is returned (merged with cached samples
-    // above) but never written over the previous entry.
-    if (!failed) {
-      await this.cache.set(activityKey, { value: activity, fetchedAt, etag: null });
-    }
-    return { activity, deferredTrajectory };
+  /** Trajectory stage fetch: one stats request (plus bounded
+   *  202 retries inside the provider), concurrent with supply
+   *  chain. A fresh cached sample is not re-fetched by the
+   *  caller path when core came from fresh cache and the
+   *  sample exists — handled by returning the cached part. */
+  private async fetchCommitActivityPart(
+    ref: RepoRef,
+    budget: BudgetState,
+  ): Promise<ActivityPart<'commitActivity'>> {
+    const provider = getProviderForRef(ref);
+    const part = await this.fetchActivityPart('commitActivity', () =>
+      provider.getCommitActivity(ref),
+    );
+    noteBudget(budget, part);
+    return part;
   }
 
   /** One activity endpoint, failure-isolated. Non-ProviderError
    *  failures (bugs, aborts) still propagate — they are not API
    *  failures the report can label. */
-  private async fetchActivityPart<T>(
-    endpoint: ActivityEndpoint,
-    fetchFn: () => Promise<ProviderFetchResult<T>>,
-  ): Promise<{
-    endpoint: ActivityEndpoint;
-    data: T | null;
-    truncated: boolean;
-    error: ProviderErrorData | null;
-    rateLimit: RateLimitInfo | null;
-  }> {
+  private async fetchActivityPart<K extends ActivityEndpoint>(
+    endpoint: K,
+    fetchFn: () => Promise<ProviderFetchResult<ActivitySampleMap[K]>>,
+  ): Promise<ActivityPart<K>> {
     try {
       const res = await fetchFn();
       return {
@@ -741,10 +927,18 @@ export class RepositoryService {
         truncated: res.truncated ?? false,
         error: null,
         rateLimit: res.rateLimit,
+        diagnostics: res.diagnostics,
       };
     } catch (error) {
       if (error instanceof ProviderError) {
-        return { endpoint, data: null, truncated: false, error: toErrorData(error), rateLimit: error.rateLimit };
+        return {
+          endpoint,
+          data: null,
+          truncated: false,
+          error: toErrorData(error),
+          rateLimit: error.rateLimit,
+          diagnostics: { status: error.status, attempts: 1 },
+        };
       }
       throw error;
     }
@@ -793,6 +987,139 @@ export class RepositoryService {
 }
 
 export { toErrorData } from '../domain/repository';
+
+
+/** One endpoint's outcome, keyed by endpoint (Batch 9 — the
+ *  positional index casts are gone). */
+export interface ActivityPart<K extends ActivityEndpoint = ActivityEndpoint> {
+  endpoint: K;
+  data: ActivitySampleMap[K];
+  truncated: boolean;
+  error: ProviderErrorData | null;
+  rateLimit: RateLimitInfo | null;
+  diagnostics?: { status: number | null; attempts: number };
+}
+
+export type ActivityPartMap = { [K in ActivityEndpoint]: ActivityPart<K> };
+
+const CORE_ENDPOINTS: ActivityEndpoint[] = [
+  'contributors',
+  'commits',
+  'releases',
+  'issues',
+  'pulls',
+  'communityProfile',
+  'ci',
+];
+
+const ENDPOINT_LABELS: Record<ActivityEndpoint, string> = {
+  contributors: 'Contributors',
+  commits: 'Commits',
+  releases: 'Releases',
+  issues: 'Issues',
+  pulls: 'Pull requests',
+  communityProfile: 'Community profile',
+  ci: 'CI presence',
+  commitActivity: 'Trajectory',
+};
+
+function deferredPart<K extends ActivityEndpoint>(
+  endpoint: K,
+  label: string,
+  budget: BudgetState,
+): ActivityPart<K> {
+  return {
+    endpoint,
+    data: null,
+    truncated: false,
+    error: deferredError(label, budget.rateLimit),
+    rateLimit: budget.rateLimit,
+  };
+}
+
+function noteBudget(budget: BudgetState, part: ActivityPart): void {
+  budget.rateLimit = mergeLatestRateLimit(budget.rateLimit, part.rateLimit);
+  budget.remaining = budget.rateLimit?.remaining ?? budget.remaining;
+  if (
+    (budget.remaining !== null && budget.remaining <= 0) ||
+    part.error?.code === 'RATE_LIMITED'
+  ) {
+    budget.limited = true;
+  }
+}
+
+function sampleOf<K extends ActivityEndpoint>(
+  activity: ActivityData,
+  endpoint: K,
+): ActivitySampleMap[K] {
+  switch (endpoint) {
+    case 'ci':
+      return activity.ciWorkflowsPresent as ActivitySampleMap[K];
+    default:
+      return activity[endpoint as Exclude<K, 'ci'>] as ActivitySampleMap[K];
+  }
+}
+
+/** Merge endpoint parts into ActivityData with per-endpoint
+ *  cached fallback: a failed endpoint keeps its cached sample
+ *  (labelled by the cached fetchedAt) instead of going null. */
+export function assembleActivity(
+  parts: ActivityPartMap,
+  cachedActivity: ActivityData | null,
+): ActivityData {
+  const pick = <K extends ActivityEndpoint>(endpoint: K): ActivitySampleMap[K] => {
+    const part = parts[endpoint];
+    if (part.error !== null && cachedActivity) {
+      const cachedValue = sampleOf(cachedActivity, endpoint);
+      if (cachedValue !== null) return cachedValue;
+    }
+    return part.data;
+  };
+  const errors: ActivityData['errors'] = {};
+  for (const endpoint of Object.keys(parts) as ActivityEndpoint[]) {
+    const error = parts[endpoint].error;
+    if (error) errors[endpoint] = error;
+  }
+  const usedCachedSample =
+    cachedActivity !== null &&
+    (Object.keys(parts) as ActivityEndpoint[]).some(
+      (endpoint) =>
+        parts[endpoint].error !== null && sampleOf(cachedActivity, endpoint) !== null,
+    );
+  const truncatedOf = (endpoint: 'contributors' | 'commits' | 'releases' | 'issues' | 'pulls') =>
+    parts[endpoint].error
+      ? (cachedActivity?.truncated[endpoint] ?? false)
+      : parts[endpoint].truncated;
+  return {
+    contributors: pick('contributors'),
+    commits: pick('commits'),
+    releases: pick('releases'),
+    issues: pick('issues'),
+    pulls: pick('pulls'),
+    communityProfile: pick('communityProfile'),
+    ciWorkflowsPresent: pick('ci'),
+    commitActivity: pick('commitActivity'),
+    truncated: {
+      contributors: truncatedOf('contributors'),
+      commits: truncatedOf('commits'),
+      releases: truncatedOf('releases'),
+      issues: truncatedOf('issues'),
+      pulls: truncatedOf('pulls'),
+    },
+    errors,
+    fetchedAt:
+      usedCachedSample && cachedActivity ? cachedActivity.fetchedAt : new Date().toISOString(),
+  };
+}
+
+/** Supply-chain placeholder while the live check runs: unknown
+ *  + pending, never clean, verdict withholds "Use it". */
+export function pendingSupplyChain(nowMs: number): SupplyChainData {
+  return {
+    ...unknownSupplyChain(new Date(nowMs).toISOString(), null),
+    pending: true,
+  };
+}
 
 /** Assemble the verdict's inputs from the scored report and the
  *  0.3.0 trust layers. Pure given its inputs — the only clock
@@ -848,10 +1175,16 @@ export function verdictInput(
         (v) => v.severity === 'high' && v.confirmation !== 'confirmed' && !v.dev,
       ).length,
       devCriticalCount: supplyChain.vulnerabilities.filter(
-        (v) => v.severity === 'critical' && v.dev,
+        (v) => v.severity === 'critical' && v.dev && v.confirmation === 'confirmed',
       ).length,
       devHighCount: supplyChain.vulnerabilities.filter(
-        (v) => v.severity === 'high' && v.dev,
+        (v) => v.severity === 'high' && v.dev && v.confirmation === 'confirmed',
+      ).length,
+      devPossibleCriticalCount: supplyChain.vulnerabilities.filter(
+        (v) => v.severity === 'critical' && v.dev && v.confirmation !== 'confirmed',
+      ).length,
+      devPossibleHighCount: supplyChain.vulnerabilities.filter(
+        (v) => v.severity === 'high' && v.dev && v.confirmation !== 'confirmed',
       ).length,
       totalVulnerabilities: supplyChain.totalVulnerabilities,
       depsScanned: supplyChain.depsScanned,

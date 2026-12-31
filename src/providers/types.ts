@@ -45,6 +45,9 @@ export interface ProviderFetchResult<T> {
    *  the sample is capped and may not represent the whole repo.
    *  Only set for list endpoints. */
   truncated?: boolean;
+  /** Batch 9 diagnostics for endpoints with non-data outcomes
+   *  (commit-activity stats): final HTTP status + attempts. */
+  diagnostics?: { status: number | null; attempts: number };
 }
 
 export interface RepoProvider {

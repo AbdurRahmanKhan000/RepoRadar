@@ -48,7 +48,7 @@ describe('shouldRetryCommitActivity', () => {
     expect(shouldRetryCommitActivity(1, 50)).toBe(true);
     expect(shouldRetryCommitActivity(2, 50)).toBe(true);
     expect(shouldRetryCommitActivity(3, 50)).toBe(false);
-    expect(COMMIT_ACTIVITY_202_DELAYS_MS).toEqual([2_000, 4_000, 8_000]);
+    expect(COMMIT_ACTIVITY_202_DELAYS_MS).toEqual([500, 1_500, 3_000]);
   });
   it('stops when the reported budget is nearly exhausted', () => {
     expect(shouldRetryCommitActivity(0, 3)).toBe(true);

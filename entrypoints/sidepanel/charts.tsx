@@ -6,7 +6,7 @@
 // labelled region with a text equivalent — a chart never carries
 // information that exists only as colour or shape.
 
-import { Bar, BarChart, CartesianGrid, Cell, ComposedChart, Line, Pie, PieChart, Tooltip, XAxis, YAxis } from 'recharts';
+import { Bar, BarChart, CartesianGrid, Cell, ComposedChart, Line, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 
 import type { ActivityData, CommitSample } from '../../src/domain/activity';
 import { formatLanguagePercent, type LanguageBreakdown } from '../../src/domain/repository';
@@ -25,9 +25,12 @@ export function gradeColor(score: number): string {
 /** Score gauge: a full-circle ring filled to the score, with the
  *  number and grade overlaid as text in the centre. */
 export function ScoreGauge({ score, grade, gradeText }: { score: number; grade: string; gradeText: string }) {
+  // Clamp messy values: an out-of-range score must never draw a
+  // negative or over-full ring (Batch 9).
+  const clamped = Number.isFinite(score) ? Math.min(100, Math.max(0, score)) : 0;
   const data = [
-    { name: 'Score', value: score },
-    { name: 'Remaining', value: 100 - score },
+    { name: 'Score', value: clamped },
+    { name: 'Remaining', value: 100 - clamped },
   ];
   return (
     <div
@@ -49,12 +52,12 @@ export function ScoreGauge({ score, grade, gradeText }: { score: number; grade: 
           strokeWidth={0}
           isAnimationActive={false}
         >
-          <Cell fill={gradeColor(score)} />
+          <Cell fill={gradeColor(clamped)} />
           <Cell fill="var(--chart-track)" />
         </Pie>
       </PieChart>
       <div className="score-gauge-center" aria-hidden="true">
-        <span className="score-number">{score}</span>
+        <span className="score-number">{clamped}</span>
         <span className="score-grade">
           {grade} · {gradeText}
         </span>
@@ -72,26 +75,35 @@ export interface WeekBucket {
  *  first. Commits outside the 12-week window are ignored; the
  *  sample window is 90 days, so the first bucket is partial. */
 export function weeklyCommitBuckets(commits: CommitSample[], nowMs: number): WeekBucket[] {
-  const dayMs = 86_400_000;
+  // Calendar arithmetic, not millisecond subtraction: across a
+  // DST transition a local week is 167/169 hours, and ms math
+  // bucketed commits into the wrong week (Batch 9).
   const weekStart = (d: Date) => {
     const copy = new Date(d.getFullYear(), d.getMonth(), d.getDate());
     copy.setDate(copy.getDate() - copy.getDay()); // week starts Sunday
-    return copy.getTime();
+    return copy;
   };
   const nowWeek = weekStart(new Date(nowMs));
-  const buckets: WeekBucket[] = [];
+  const starts: Date[] = [];
   for (let i = 11; i >= 0; i--) {
-    const start = nowWeek - i * 7 * dayMs;
-    buckets.push({
-      week: new Date(start).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }),
-      commits: 0,
-    });
+    const start = new Date(nowWeek);
+    start.setDate(start.getDate() - i * 7);
+    starts.push(start);
   }
+  const buckets: WeekBucket[] = starts.map((start) => ({
+    week: start.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }),
+    commits: 0,
+  }));
   for (const commit of commits) {
     if (!commit.committedAt) continue;
     const at = new Date(commit.committedAt).getTime();
     if (Number.isNaN(at)) continue;
-    const idx = 11 - Math.floor((nowWeek - weekStart(new Date(at))) / (7 * dayMs));
+    const commitWeek = weekStart(new Date(at)).getTime();
+    const idx = starts.findIndex(
+      (start, i) =>
+        commitWeek >= start.getTime() &&
+        (i === starts.length - 1 || commitWeek < (starts[i + 1] as Date).getTime()),
+    );
     const bucket = buckets[idx];
     if (bucket) bucket.commits += 1;
   }
@@ -110,7 +122,8 @@ export function ActivityChart({ activity, nowMs }: { activity: ActivityData; now
       role="img"
       aria-label={`Weekly commits over the last 12 weeks, ${total} commits in the sample`}
     >
-      <BarChart width={320} height={150} data={data} margin={{ top: 4, right: 4, bottom: 0, left: -18 }}>
+      <ResponsiveContainer width="100%" height={150}>
+      <BarChart data={data} margin={{ top: 4, right: 4, bottom: 0, left: -18 }}>
         <CartesianGrid stroke="var(--chart-grid)" vertical={false} />
         <XAxis dataKey="week" tick={{ fontSize: 10, fill: 'var(--muted)' }} interval={2} />
         <YAxis allowDecimals={false} tick={{ fontSize: 10, fill: 'var(--muted)' }} />
@@ -120,8 +133,9 @@ export function ActivityChart({ activity, nowMs }: { activity: ActivityData; now
         />
         <Bar dataKey="commits" fill="#58a6ff" radius={[3, 3, 0, 0]} isAnimationActive={false} />
       </BarChart>
+      </ResponsiveContainer>
       <p className="muted small chart-note">
-        {total} commits in the 90-day sample, grouped by week.
+        {total} of {commits.length} sampled commits fall in the last 12 weeks, grouped by week.
       </p>
     </div>
   );
@@ -153,15 +167,23 @@ export function LanguageDonut({ languages }: { languages: LanguageBreakdown }) {
       ),
     });
   }
+  // Remainder slice (not in the legend): shares are tenths that
+  // sum to 100.0, but a partial/old breakdown may sum below —
+  // the gap renders as track, never as another language.
+  const shareSum = data.reduce((sum, d) => sum + d.value, 0);
+  const chartData =
+    shareSum < 99.95
+      ? [...data, { name: '__remainder', value: Math.round((100 - shareSum) * 10) / 10, label: '' }]
+      : data;
   return (
     <div
       className="language-donut"
       role="img"
       aria-label={`Language distribution: ${data.map((d) => `${d.name} ${d.label}`).join(', ')}`}
     >
-      <PieChart width={300} height={150}>
+      <PieChart width={150} height={150}>
         <Pie
-          data={data}
+          data={chartData}
           dataKey="value"
           nameKey="name"
           cx={75}
@@ -171,15 +193,22 @@ export function LanguageDonut({ languages }: { languages: LanguageBreakdown }) {
           strokeWidth={0}
           isAnimationActive={false}
         >
-          {data.map((entry, i) => (
-            <Cell key={entry.name} fill={CHART_COLORS[i % CHART_COLORS.length]} />
+          {chartData.map((entry, i) => (
+            <Cell
+              key={`${entry.name}-${i}`}
+              fill={
+                entry.name === '__remainder'
+                  ? 'var(--chart-track)'
+                  : CHART_COLORS[i % CHART_COLORS.length]
+              }
+            />
           ))}
         </Pie>
         <Tooltip formatter={(_value, _name, item) => [item?.payload?.label ?? '', 'Share']} />
       </PieChart>
       <ul className="donut-legend" aria-label="Languages by share">
         {data.map((entry, i) => (
-          <li key={entry.name}>
+          <li key={`${entry.name}-${i}`}>
             <span
               className="legend-swatch"
               style={{ backgroundColor: CHART_COLORS[i % CHART_COLORS.length] }}
@@ -214,7 +243,8 @@ export function TrajectoryChart({ trajectory }: { trajectory: TrajectoryResult }
       role="img"
       aria-label={`Weekly commits over the last ${trajectory.weeksUsed} complete weeks, ${total} commits in total, with the trend line${hasPartial ? '; the current partial week is shown separately and excluded from the trend' : ''}`}
     >
-      <ComposedChart width={320} height={150} data={data} margin={{ top: 4, right: 4, bottom: 0, left: -18 }}>
+      <ResponsiveContainer width="100%" height={150}>
+      <ComposedChart data={data} margin={{ top: 4, right: 4, bottom: 0, left: -18 }}>
         <CartesianGrid stroke="var(--chart-grid)" vertical={false} />
         <XAxis dataKey="week" tick={{ fontSize: 10, fill: 'var(--muted)' }} interval={7} />
         <YAxis allowDecimals={false} tick={{ fontSize: 10, fill: 'var(--muted)' }} />
@@ -246,6 +276,7 @@ export function TrajectoryChart({ trajectory }: { trajectory: TrajectoryResult }
           isAnimationActive={false}
         />
       </ComposedChart>
+      </ResponsiveContainer>
       <p className="muted small chart-note">
         {total} commits over {trajectory.weeksUsed} complete weeks (GitHub commit activity).
         {hasPartial
