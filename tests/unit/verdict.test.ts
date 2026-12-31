@@ -38,7 +38,7 @@ describe('buildVerdict — Use it', () => {
     expect(verdict.label).toBe('use');
     expect(verdict.title).toBe('Use it');
     expect(verdict.subtitle).toContain('Adoption signal');
-    expect(verdict.modelVersion).toBe('1.1.0');
+    expect(verdict.modelVersion).toBe('1.2.0');
     expect(verdict.reasons.map((r) => r.evidenceKey)).toContain('overallScore');
     expect(verdict.reasons.map((r) => r.evidenceKey)).toContain('supplyChain');
   });

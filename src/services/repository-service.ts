@@ -464,6 +464,12 @@ export class RepositoryService {
       if (cached) await this.cache.remove(supplyKey);
       return data;
     }
+    if (data.status === 'partial') {
+      // A partial result is shown (it is newer evidence) but
+      // never cached as a complete one, and never overwrites a
+      // previous good entry (Batch 7).
+      return data;
+    }
     await this.cache.set(supplyKey, { value: data, fetchedAt: data.fetchedAt, etag: null });
     return data;
   }
@@ -761,10 +767,30 @@ export function verdictInput(
       status: supplyChain.status,
       deferred: supplyChain.deferred ?? false,
       riskLabel: supplyChain.riskLabel,
-      criticalCount: supplyChain.vulnerabilities.filter((v) => v.severity === 'critical').length,
-      highCount: supplyChain.vulnerabilities.filter((v) => v.severity === 'high').length,
+      // Batch 7: only a confirmed exact-pin runtime finding is a
+      // hard warning. Missing confirmation (pre-Batch-7 cache)
+      // counts as possible, never confirmed.
+      criticalCount: supplyChain.vulnerabilities.filter(
+        (v) => v.severity === 'critical' && v.confirmation === 'confirmed' && !v.dev,
+      ).length,
+      highCount: supplyChain.vulnerabilities.filter(
+        (v) => v.severity === 'high' && v.confirmation === 'confirmed' && !v.dev,
+      ).length,
+      possibleCriticalCount: supplyChain.vulnerabilities.filter(
+        (v) => v.severity === 'critical' && v.confirmation !== 'confirmed' && !v.dev,
+      ).length,
+      possibleHighCount: supplyChain.vulnerabilities.filter(
+        (v) => v.severity === 'high' && v.confirmation !== 'confirmed' && !v.dev,
+      ).length,
+      devCriticalCount: supplyChain.vulnerabilities.filter(
+        (v) => v.severity === 'critical' && v.dev,
+      ).length,
+      devHighCount: supplyChain.vulnerabilities.filter(
+        (v) => v.severity === 'high' && v.dev,
+      ).length,
       totalVulnerabilities: supplyChain.totalVulnerabilities,
       depsScanned: supplyChain.depsScanned,
+      depsChecked: supplyChain.depsChecked,
     },
     unknownCategories: report.categories
       .filter((c) => c.status === 'unknown')

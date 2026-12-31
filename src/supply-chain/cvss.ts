@@ -31,15 +31,22 @@ export function cvssRoundup(value: number): number {
 }
 
 /** Parse a CVSS:3.1 vector string into its metric values, or null
- *  when the string is not a well-formed CVSS 3.1 vector. */
+ *  when the string is not a well-formed CVSS 3.1 vector. Strict
+ *  (Batch 7): exactly the eight base metrics, each once, each
+ *  with a valid value — duplicates, unknown metrics, extra
+ *  segments and lowercase keys are rejected, never half-read. */
 export function parseCvss31Vector(
   vector: string,
 ): { av: MetricKey; ac: 'L' | 'H'; pr: 'N' | 'L' | 'H'; ui: 'N' | 'R'; s: 'U' | 'C'; c: 'N' | 'L' | 'H'; i: 'N' | 'L' | 'H'; a: 'N' | 'L' | 'H' } | null {
   if (!vector.startsWith('CVSS:3.1/')) return null;
+  const segments = vector.slice('CVSS:3.1/'.length).split('/');
+  if (segments.length !== 8) return null;
   const parts = new Map<string, string>();
-  for (const segment of vector.slice('CVSS:3.1/'.length).split('/')) {
-    const [key, value] = segment.split(':');
-    if (!key || !value) return null;
+  for (const segment of segments) {
+    const pair = segment.split(':');
+    if (pair.length !== 2) return null;
+    const [key, value] = pair as [string, string];
+    if (!key || !value || parts.has(key)) return null;
     parts.set(key, value);
   }
   const av = parts.get('AV');
@@ -98,7 +105,10 @@ export function severityForCvssVector(
   if (score >= 9) return { level: 'critical', score };
   if (score >= 7) return { level: 'high', score };
   if (score >= 4) return { level: 'medium', score };
-  return { level: 'low', score };
+  if (score > 0) return { level: 'low', score };
+  // CVSS 0.0 is "None" in the FIRST.org bands — a real score
+  // that deducts nothing, not a low-severity finding.
+  return { level: 'none', score };
 }
 
 /** Map the severity word some advisory databases attach to a
@@ -115,6 +125,8 @@ export function severityForDbSpecific(value: string | undefined): SeverityLevel 
       return 'medium';
     case 'LOW':
       return 'low';
+    case 'NONE':
+      return 'none';
     default:
       return 'unknown';
   }

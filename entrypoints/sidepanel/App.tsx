@@ -1040,24 +1040,38 @@ function App() {
                   </div>
                 </>
               )}
-              {supplyChain.status === 'ok' && supplyChain.riskScore !== null && supplyChain.riskLabel && (
+              {(supplyChain.status === 'ok' || supplyChain.status === 'partial') &&
+                supplyChain.riskScore !== null &&
+                supplyChain.riskLabel && (
                 <>
                   <p>
                     <strong>Risk: {riskLabelText(supplyChain.riskLabel)}</strong>
                     {' · '}
                     {supplyChain.riskScore} / 100
+                    {supplyChain.provisional ? ' (provisional)' : ''}
                   </p>
+                  {supplyChain.status === 'partial' && (
+                    <p className="muted small">
+                      Partial check — {(supplyChain.failedManifests ?? []).join(', ') || 'a manifest'}{' '}
+                      could not be read, so this covers only the manifests that could. The
+                      unread part is unknown, not clean.
+                    </p>
+                  )}
                   <p className="muted small">
-                    {supplyChain.depsScanned} dependencies scanned · {supplyChain.vulnerableDeps}{' '}
-                    vulnerable · {supplyChain.totalVulnerabilities} vulnerabilities ·{' '}
+                    {supplyChain.depsScanned} dependencies scanned ·{' '}
+                    {supplyChain.depsChecked ?? supplyChain.depsScanned} checked ·{' '}
+                    {supplyChain.vulnerableDeps} vulnerable ·{' '}
+                    {supplyChain.totalVulnerabilities} vulnerabilities ·{' '}
                     {supplyChain.abandonedDeps === null
                       ? 'abandoned count unknown'
-                      : `${supplyChain.abandonedDeps} abandoned`}
+                      : `${supplyChain.abandonedDeps} abandoned (${supplyChain.abandonedChecked ?? supplyChain.depsScanned} of ${supplyChain.depsScanned} checked)`}
                   </p>
                   {supplyChain.manifests.length > 0 && (
                     <p className="muted small">
                       Manifests: {supplyChain.manifests.map((m) => m.path).join(', ')}
-                      {supplyChain.hasLockfile ? ' · lockfile present' : ' · no lockfile'}
+                      {supplyChain.hasLockfile
+                        ? ` · lockfile present${supplyChain.lockfiles?.length ? ` (${supplyChain.lockfiles.join(', ')})` : ''}`
+                        : ' · no lockfile'}
                       {supplyChain.truncated ? ' · dependency list capped at 50' : ''}
                     </p>
                   )}
@@ -1067,7 +1081,11 @@ function App() {
                         <li key={`${vuln.ecosystem}:${vuln.packageName}:${vuln.id}`} className="vuln-item">
                           <strong>
                             {vuln.packageName}
-                            {vuln.version ? `@${vuln.version}` : ''}
+                            {vuln.versionSpec
+                              ? `@${vuln.versionSpec}`
+                              : vuln.version
+                                ? `@${vuln.version}`
+                                : ''}
                           </strong>
                           {' — '}
                           {vuln.id}{' '}
@@ -1076,16 +1094,27 @@ function App() {
                               ? 'Unknown severity'
                               : vuln.severity.charAt(0).toUpperCase() + vuln.severity.slice(1)}
                             {vuln.cvssScore !== null ? ` · CVSS ${vuln.cvssScore}` : ''}
-                          </span>
+                          </span>{' '}
+                          {vuln.confirmation !== 'confirmed' && (
+                            <span className="sev-badge sev-possible">Possible — range allows it</span>
+                          )}{' '}
+                          {vuln.dev && <span className="sev-badge sev-dev">Dev dependency</span>}
                           <p className="muted small">{vuln.summary}</p>
+                          {vuln.confirmation !== 'confirmed' && (
+                            <p className="muted small">
+                              Checked at the range minimum ({vuln.version}); the installed
+                              version may be newer and patched.
+                            </p>
+                          )}
                         </li>
                       ))}
                     </ul>
                   )}
                   {supplyChain.vulnerabilities.length === 0 && (
                     <p className="muted small">
-                      No known vulnerabilities in the dependencies checked. Versions checked are
-                      the minimum of each declared range — the installed version may be newer.
+                      No known vulnerabilities in the dependencies checked. Range
+                      specifications are checked at their minimum — the installed version
+                      may be newer.
                     </p>
                   )}
                   <p className="muted small">

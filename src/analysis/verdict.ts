@@ -1,4 +1,4 @@
-// Verdict — pure, deterministic rule engine (version 1.1.0):
+// Verdict — pure, deterministic rule engine (version 1.2.0):
 // same inputs → same verdict and same ordered reasons. The
 // verdict is an ADOPTION SIGNAL based on public repository
 // evidence — never "safe" or "secure". Every reason cites the
@@ -6,8 +6,12 @@
 // evidence behind it.
 //
 // Rules, in priority order:
-//   1. Stay away (hard warnings) — archived, or ≥1 Critical
-//      vulnerability. These surface even when the report is
+//   1. Stay away (hard warnings) — archived, or ≥1 CONFIRMED
+//      Critical vulnerability in a runtime dependency (exact
+//      pin, Batch 7). A possible (range-minimum) or dev-only
+//      critical is caution, never Stay away: the range may
+//      install a patched version and dev code does not ship.
+//      These surface even when the report is
 //      provisional (coverage < 40%): a withheld score must not
 //      hide the two most decision-relevant facts. Coverage is
 //      noted in the reasons.
@@ -19,7 +23,9 @@
 //      that never released counts as "no release in 365+ days"
 //      here); trajectory Declining AND score < 60.
 //   4. Use with caution — any of: score < 75; any High
-//      vulnerability; trajectory Declining, unknown, insufficient
+//      vulnerability (confirmed, possible or dev); any possible
+//      or dev Critical; a partial supply-chain check; trajectory
+//      Declining, unknown, insufficient
 //      or deferred; coverage < 65%; no release in 12 months —
 //      only when the repo HAS released before; supply-chain risk
 //      Elevated or High; supply-chain check unavailable, deferred
@@ -54,7 +60,7 @@ import type { Confidence, Grade } from '../domain/report';
 import type { RiskLabel } from '../supply-chain/types';
 import type { TrajectoryClassification } from './trajectory';
 
-export const VERDICT_MODEL_VERSION = '1.1.0';
+export const VERDICT_MODEL_VERSION = '1.2.0';
 
 export type VerdictLabel = 'use' | 'caution' | 'avoid' | 'not-enough-data';
 
@@ -75,14 +81,29 @@ export interface Verdict {
 }
 
 export type SupplyChainVerdictInput = {
-  status: 'ok' | 'no-manifest' | 'unknown';
+  status: 'ok' | 'partial' | 'no-manifest' | 'unknown';
   /** True when the check was deliberately deferred (Batch 3). */
   deferred?: boolean;
   riskLabel: RiskLabel | null;
+  /** CONFIRMED critical vulnerabilities in runtime dependencies
+   *  (exact pins only, Batch 7) — the hard-warning count. */
   criticalCount: number;
+  /** Confirmed high vulnerabilities in runtime dependencies. */
   highCount: number;
+  /** Critical findings at a range minimum in runtime deps:
+   *  the range allows a vulnerable version; the installed
+   *  version was not confirmed. Caution, never Stay away. */
+  possibleCriticalCount?: number;
+  possibleHighCount?: number;
+  /** Critical/high findings in development dependencies (exact
+   *  or range): dev code does not ship. Caution, never Stay
+   *  away on its own. */
+  devCriticalCount?: number;
+  devHighCount?: number;
   totalVulnerabilities: number;
   depsScanned: number;
+  /** Dependencies actually checked against OSV. */
+  depsChecked?: number;
 };
 
 export interface VerdictInput {
@@ -156,6 +177,10 @@ export function buildVerdict(input: VerdictInput): Verdict {
   const sc = input.supplyChain;
   const critical = sc?.criticalCount ?? 0;
   const high = sc?.highCount ?? 0;
+  const possibleCritical = sc?.possibleCriticalCount ?? 0;
+  const possibleHigh = sc?.possibleHighCount ?? 0;
+  const devCritical = sc?.devCriticalCount ?? 0;
+  const devHigh = sc?.devHighCount ?? 0;
   const score = input.overallScore;
   const scoreRaw = input.overallScoreRaw ?? input.overallScore;
   const coverageRaw = input.coverageRaw ?? input.coverage;
@@ -191,6 +216,25 @@ export function buildVerdict(input: VerdictInput): Verdict {
         text: sc?.deferred
           ? 'Supply-chain check was deferred to save GitHub budget.'
           : 'Supply-chain risk could not be checked.',
+        evidenceKey: 'supplyChain',
+      });
+    } else if (sc.status === 'partial') {
+      reasons.push({
+        text: 'Part of the supply-chain check could not be completed — a dependency manifest could not be read.',
+        evidenceKey: 'supplyChain',
+      });
+    }
+    // Possible/dev criticals are not hard warnings, but a
+    // withheld score must not hide them either (Batch 7).
+    if (possibleCritical >= 1) {
+      reasons.push({
+        text: `${possibleCritical} critical ${possibleCritical === 1 ? 'vulnerability may affect' : 'vulnerabilities may affect'} its dependencies — the declared version range allows a vulnerable version; the installed version was not confirmed.`,
+        evidenceKey: 'supplyChain',
+      });
+    }
+    if (devCritical >= 1) {
+      reasons.push({
+        text: `${devCritical} critical ${devCritical === 1 ? 'vulnerability' : 'vulnerabilities'} in development dependencies — they do not ship with the product, but can affect the build environment.`,
         evidenceKey: 'supplyChain',
       });
     }
@@ -276,6 +320,36 @@ export function buildVerdict(input: VerdictInput): Verdict {
   if (high >= 1) {
     cautionReasons.push({
       text: `${high} high-severity ${high === 1 ? 'vulnerability' : 'vulnerabilities'} in its dependencies.`,
+      evidenceKey: 'supplyChain',
+    });
+  }
+  if (possibleCritical >= 1) {
+    cautionReasons.push({
+      text: `${possibleCritical} critical ${possibleCritical === 1 ? 'vulnerability may affect' : 'vulnerabilities may affect'} its dependencies — the declared version range allows a vulnerable version; the installed version was not confirmed.`,
+      evidenceKey: 'supplyChain',
+    });
+  }
+  if (possibleHigh >= 1) {
+    cautionReasons.push({
+      text: `${possibleHigh} high-severity ${possibleHigh === 1 ? 'vulnerability may affect' : 'vulnerabilities may affect'} its dependencies — the declared version range allows a vulnerable version; the installed version was not confirmed.`,
+      evidenceKey: 'supplyChain',
+    });
+  }
+  if (devCritical >= 1) {
+    cautionReasons.push({
+      text: `${devCritical} critical ${devCritical === 1 ? 'vulnerability' : 'vulnerabilities'} in development dependencies — they do not ship with the product, but can affect the build environment.`,
+      evidenceKey: 'supplyChain',
+    });
+  }
+  if (devHigh >= 1) {
+    cautionReasons.push({
+      text: `${devHigh} high-severity ${devHigh === 1 ? 'vulnerability' : 'vulnerabilities'} in development dependencies — they do not ship with the product, but can affect the build environment.`,
+      evidenceKey: 'supplyChain',
+    });
+  }
+  if (sc?.status === 'partial') {
+    cautionReasons.push({
+      text: 'Part of the supply-chain check could not be completed — a dependency manifest could not be read, so dependency risk is only partly known.',
       evidenceKey: 'supplyChain',
     });
   }
@@ -375,8 +449,13 @@ export function buildVerdict(input: VerdictInput): Verdict {
     coverageRaw >= USE_IT_MIN_COVERAGE &&
     critical === 0 &&
     high === 0 &&
+    possibleCritical === 0 &&
+    possibleHigh === 0 &&
+    devCritical === 0 &&
+    devHigh === 0 &&
     sc !== null &&
     sc.status !== 'unknown' &&
+    sc.status !== 'partial' &&
     sc.riskLabel !== 'elevated' &&
     sc.riskLabel !== 'high' &&
     (input.trajectory === 'growing' || input.trajectory === 'stable') &&
@@ -408,8 +487,8 @@ export function buildVerdict(input: VerdictInput): Verdict {
     useReasons.push({
       text:
         sc.totalVulnerabilities === 0
-          ? `No known vulnerabilities in ${sc.depsScanned} ${sc.depsScanned === 1 ? 'dependency' : 'dependencies'} checked.`
-          : `No high or critical vulnerabilities in ${sc.depsScanned} ${sc.depsScanned === 1 ? 'dependency' : 'dependencies'} checked.`,
+          ? `No known vulnerabilities in ${sc.depsChecked ?? sc.depsScanned} ${(sc.depsChecked ?? sc.depsScanned) === 1 ? 'dependency' : 'dependencies'} checked.`
+          : `No high or critical vulnerabilities in ${sc.depsChecked ?? sc.depsScanned} ${(sc.depsChecked ?? sc.depsScanned) === 1 ? 'dependency' : 'dependencies'} checked.`,
       evidenceKey: 'supplyChain',
     });
   }

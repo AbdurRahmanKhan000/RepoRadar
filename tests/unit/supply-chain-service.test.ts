@@ -173,10 +173,14 @@ describe('SupplyChainService', () => {
       severity: 'medium',
       cvssScore: 5.3,
     });
-    // High −15, Medium −7, abandoned lodash −5, no lockfile −5 → 68.
-    expect(result.riskScore).toBe(68);
+    // Batch 7: lodash is a RANGE (^4.17.20), so findings are
+    // possible and deduct half: High −7.5, Medium −3.5,
+    // abandoned lodash −5, no lockfile −5 → 79.
+    expect(result.vulnerabilities[0]?.confirmation).toBe('possible');
+    expect(result.riskScore).toBe(79);
     expect(result.riskLabel).toBe('moderate');
     expect(result.abandonedDeps).toBe(1);
+    expect(result.abandonedChecked).toBe(3);
   });
 
   it('keeps the batch record when a detail fetch fails (unknown severity)', async () => {
@@ -226,7 +230,7 @@ describe('SupplyChainService', () => {
     expect(result.error?.code).toBe('NETWORK_ERROR');
   });
 
-  it('skips a failed manifest and still checks the others', async () => {
+  it('marks a failed manifest partial and still checks the others (Batch 7)', async () => {
     const fetchFn = makeFetch({
       depsDev: { requests: '2026-01-01T00:00:00Z' },
     });
@@ -235,10 +239,14 @@ describe('SupplyChainService', () => {
       'requirements.txt': 'requests==2.31.0\n',
     });
     const result = await makeService(provider, fetchFn).analyze(ref, FIXED_NOW);
-    expect(result.status).toBe('ok');
+    expect(result.status).toBe('partial');
+    expect(result.failedManifests).toEqual(['package.json']);
+    expect(result.provisional).toBe(true);
+    // Never a clean Low score from the readable remainder.
+    expect(result.riskScore).toBeLessThan(80);
     expect(result.depsScanned).toBe(1);
     expect(result.dependencies[0]?.name).toBe('requests');
-    expect(result.manifests.find((m) => m.path === 'package.json')?.depCount).toBe(0);
+    expect(result.manifests.find((m) => m.path === 'package.json')?.failed).toBe(true);
   });
 
   it('never counts a deps.dev 404 as abandoned', async () => {

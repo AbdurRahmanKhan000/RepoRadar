@@ -7,14 +7,19 @@
 //      recursive git tree: only root manifests are read, so
 //      downloading every path in the repo was pure waste, and
 //      its silent truncation could make "no manifest" false.)
-//   2. Each manifest is fetched (contents API) and parsed;
-//      a failed manifest is skipped, the others still count.
+//   2. Each manifest is fetched (contents API) and parsed.
+//      A failed manifest makes the result 'partial' (or
+//      'unknown' when none could be read) — never a clean
+//      score from the remainder (Batch 7).
 //   3. ONE OSV querybatch covers every dependency that pins a
 //      version. An OSV failure makes the whole result 'unknown'
 //      (vulnerabilities cannot be claimed absent when the check
 //      never ran) — the parsed dependencies are kept for display.
-//   4. deps.dev is asked about the first 10 dependencies, one
-//      request each, failure-isolated per dependency.
+//   4. deps.dev is asked about the first 10 unique registry
+//      dependencies, one request each, failure-isolated. The
+//      checked denominator is reported ("X abandoned, Y of Z
+//      checked"); incomplete abandonment makes the score
+//      provisional, never silently exact.
 //   5. The deterministic risk score is computed from what is
 //      known. Unknown release dates never count as abandoned.
 
@@ -29,17 +34,19 @@ import {
 import type { RepoProvider } from '../providers/types';
 import { DepsDevClient } from './depsdev-client';
 import {
+  LOCKFILE_EXPECTED,
   MAX_DEPENDENCIES,
   MAX_MANIFESTS,
+  dedupeDependencies,
+  findLockfiles,
   findManifests,
-  hasNpmLockfile,
+  hasLockfileFor,
   parseManifest,
 } from './manifests';
 import { OsvClient } from './osv-client';
-import { ABANDONED_AFTER_MONTHS, MAX_DEPS_DEV_LOOKUPS, scoreSupplyChainRisk } from './scoring';
+import { MAX_DEPS_DEV_LOOKUPS, isAbandoned, scoreSupplyChainRisk } from './scoring';
 import type { DependencyInfo, SupplyChainData, VulnerabilityInfo } from './types';
 
-const ABANDONED_AFTER_MS = ABANDONED_AFTER_MONTHS * 30 * 86_400_000;
 
 export function unknownSupplyChain(
   fetchedAt: string,
@@ -52,11 +59,16 @@ export function unknownSupplyChain(
     vulnerabilities: [],
     riskScore: null,
     riskLabel: null,
+    provisional: true,
     depsScanned: 0,
+    depsChecked: 0,
     vulnerableDeps: 0,
     totalVulnerabilities: 0,
     abandonedDeps: null,
+    abandonedChecked: 0,
     hasLockfile: false,
+    lockfiles: [],
+    failedManifests: [],
     truncated: false,
     error,
     fetchedAt,
@@ -115,7 +127,11 @@ export class SupplyChainService {
     }
 
     const manifests = findManifests(rootPaths).slice(0, MAX_MANIFESTS);
-    const hasLockfile = hasNpmLockfile(rootPaths);
+    const lockfiles = findLockfiles(rootPaths);
+    const hasLockfile = hasLockfileFor(
+      rootPaths,
+      manifests.map((m) => m.ecosystem),
+    );
     if (manifests.length === 0 && listingTruncated) {
       // The listing was capped, so "no manifest" would be a
       // guess. Unknown is the honest result.
@@ -140,10 +156,14 @@ export class SupplyChainService {
         riskScore: null,
         riskLabel: null,
         depsScanned: 0,
+        depsChecked: 0,
         vulnerableDeps: 0,
         totalVulnerabilities: 0,
         abandonedDeps: null,
+        abandonedChecked: 0,
         hasLockfile,
+        lockfiles,
+        failedManifests: [],
         truncated: listingTruncated,
         error: null,
         fetchedAt,
@@ -151,8 +171,10 @@ export class SupplyChainService {
       };
     }
 
-    // --- 2. Fetch + parse each manifest, failure-isolated. ---
-    const dependencies: DependencyInfo[] = [];
+    // --- 2. Fetch + parse each manifest. A failure is recorded,
+    //     never silently treated as an empty manifest. ---
+    const parsedDeps: DependencyInfo[] = [];
+    const failedManifests: string[] = [];
     let truncated = listingTruncated;
     for (const manifest of manifests) {
       // Budget gate: if the listing (or a previous manifest)
@@ -160,27 +182,45 @@ export class SupplyChainService {
       // cannot succeed — defer the rest honestly instead of
       // spending requests that are guaranteed to fail.
       if (rateLimit?.remaining !== null && rateLimit?.remaining !== undefined && rateLimit.remaining <= 0) {
-        return { ...deferredSupplyChain(fetchedAt, rateLimit), manifests, hasLockfile };
+        return { ...deferredSupplyChain(fetchedAt, rateLimit), manifests, hasLockfile, lockfiles };
       }
       try {
         const res = await this.provider.getFileContent(ref, manifest.path);
         rateLimit = mergeLatestRateLimit(rateLimit, res.rateLimit);
         const parsed = parseManifest(manifest.ecosystem, res.data, manifest.path);
         manifest.depCount = parsed.length;
-        for (const dep of parsed) {
-          if (dependencies.length >= MAX_DEPENDENCIES) {
-            truncated = true;
-            break;
-          }
-          dependencies.push(dep);
-        }
-        if (truncated) break;
+        parsedDeps.push(...parsed);
       } catch {
-        // One unreadable manifest never blocks the others.
         manifest.depCount = 0;
-        continue;
+        manifest.failed = true;
+        failedManifests.push(manifest.path);
       }
     }
+    if (failedManifests.length === manifests.length) {
+      // Every manifest unreadable: dependency risk is unknown,
+      // not zero and not "low".
+      return {
+        ...unknownSupplyChain(fetchedAt, {
+          code: 'UNKNOWN',
+          message: `Dependency manifest${manifests.length === 1 ? '' : 's'} could not be read (${failedManifests.join(', ')}).`,
+          status: null,
+          detail: null,
+          rateLimit,
+        }),
+        manifests,
+        hasLockfile,
+        lockfiles,
+        failedManifests,
+        truncated,
+        rateLimit,
+      };
+    }
+    const partial = failedManifests.length > 0;
+    // Dedupe BEFORE the cap and before counting: the same
+    // dependency declared twice is one dependency (Batch 7).
+    const deduped = dedupeDependencies(parsedDeps);
+    if (deduped.length > MAX_DEPENDENCIES) truncated = true;
+    const dependencies = deduped.slice(0, MAX_DEPENDENCIES);
 
     // --- 3. ONE OSV batch for every dependency with a version. ---
     let vulnerabilities: VulnerabilityInfo[] = [];
@@ -191,6 +231,9 @@ export class SupplyChainService {
           name: d.name,
           ecosystem: d.ecosystem,
           version: d.checkVersion as string,
+          confirmation: d.specKind === 'exact' ? ('confirmed' as const) : ('possible' as const),
+          dev: d.dev,
+          versionSpec: d.versionSpec,
         })),
       );
     } catch (error) {
@@ -202,11 +245,16 @@ export class SupplyChainService {
           vulnerabilities: [],
           riskScore: null,
           riskLabel: null,
+          provisional: true,
           depsScanned: dependencies.length,
+          depsChecked: 0,
           vulnerableDeps: 0,
           totalVulnerabilities: 0,
           abandonedDeps: null,
+          abandonedChecked: 0,
           hasLockfile,
+          lockfiles,
+          failedManifests,
           truncated,
           error: toErrorData(error),
           fetchedAt,
@@ -216,61 +264,82 @@ export class SupplyChainService {
       throw error;
     }
 
-    // --- 4. deps.dev: latest release per dependency, cap 10,
-    //     failure-isolated per dependency. ---
-    let abandonedKnown = 0;
-    let abandonedCount = 0;
-    let lookupsAttempted = 0;
-    for (const dep of dependencies.slice(0, MAX_DEPS_DEV_LOOKUPS)) {
-      lookupsAttempted++;
+    // --- 4. deps.dev: latest release per unique registry
+    //     dependency, cap 10 lookups, failure-isolated.
+    //     Non-registry deps are never looked up by name — a
+    //     local file: package is not the registry package. ---
+    const lookupTargets = [
+      ...new Map(
+        dependencies
+          .filter((d) => d.specKind !== 'non-registry')
+          .map((d) => [`${d.ecosystem}:${d.name.toLowerCase()}`, d]),
+      ).values(),
+    ].slice(0, MAX_DEPS_DEV_LOOKUPS);
+    const latestByKey = new Map<string, string | null>();
+    for (const dep of lookupTargets) {
+      const key = `${dep.ecosystem}:${dep.name.toLowerCase()}`;
       try {
-        const latest = await this.depsDev.getLatestRelease(dep.ecosystem, dep.name);
-        dep.latestReleaseAt = latest;
-        if (latest === null) {
-          dep.abandoned = null;
-          continue;
-        }
-        abandonedKnown++;
-        const ageMs = nowMs - Date.parse(latest);
-        dep.abandoned = ageMs > ABANDONED_AFTER_MS;
-        if (dep.abandoned) abandonedCount++;
+        latestByKey.set(key, await this.depsDev.getLatestRelease(dep.ecosystem, dep.name));
       } catch {
-        dep.latestReleaseAt = null;
-        dep.abandoned = null;
+        latestByKey.set(key, null);
       }
     }
-    // Abandonment is "entirely unknown" only when every lookup
-    // failed to produce a date — a single known date makes the
-    // count meaningful (unknown deps simply do not add to it).
+    let abandonedChecked = 0;
+    let abandonedCount = 0;
+    for (const dep of dependencies) {
+      if (dep.specKind === 'non-registry') continue;
+      const latest = latestByKey.get(`${dep.ecosystem}:${dep.name.toLowerCase()}`);
+      if (latest === undefined || latest === null) continue;
+      dep.latestReleaseAt = latest;
+      dep.abandoned = isAbandoned(latest, nowMs);
+      if (dep.abandoned === null) continue;
+      abandonedChecked++;
+      if (dep.abandoned) abandonedCount++;
+    }
+    // Abandonment is "entirely unknown" only when no dependency
+    // produced a date. Otherwise the count is over the checked
+    // denominator, reported alongside it — never as a total
+    // over all dependencies.
     const abandonedDeps =
-      lookupsAttempted > 0 && abandonedKnown === 0 && dependencies.length > 0
-        ? null
-        : abandonedCount;
+      dependencies.length > 0 && abandonedChecked === 0 ? null : abandonedCount;
+    const abandonmentIncomplete = abandonedChecked < dependencies.length;
 
     // --- 5. Deterministic risk score from what is known. ---
-    const hasNpmManifest = manifests.some((m) => m.ecosystem === 'npm');
-    const { score, label } = scoreSupplyChainRisk({
-      severities: vulnerabilities.map((v) => v.severity),
+    const lockfileExpected = manifests.some((m) => LOCKFILE_EXPECTED.has(m.ecosystem));
+    const { score, label, provisional } = scoreSupplyChainRisk({
+      vulnerabilities: vulnerabilities.map((v) => ({
+        severity: v.severity,
+        confirmation: v.confirmation ?? 'possible',
+        dev: v.dev ?? false,
+      })),
       abandonedCount: abandonedDeps,
-      hasNpmManifest,
+      abandonmentIncomplete,
+      lockfileExpected,
       hasLockfile,
+      partial,
+      truncated,
     });
     const vulnerableDeps = new Set(
-      vulnerabilities.map((v) => `${v.ecosystem}:${v.packageName}`),
+      vulnerabilities.map((v) => `${v.ecosystem}:${v.packageName}@${v.version ?? ''}`),
     ).size;
 
     return {
-      status: 'ok',
+      status: partial ? 'partial' : 'ok',
       manifests,
       dependencies,
       vulnerabilities,
       riskScore: score,
       riskLabel: label,
+      provisional,
       depsScanned: dependencies.length,
+      depsChecked: checkable.length,
       vulnerableDeps,
       totalVulnerabilities: vulnerabilities.length,
       abandonedDeps,
+      abandonedChecked,
       hasLockfile,
+      lockfiles,
+      failedManifests,
       truncated,
       error: null,
       fetchedAt,

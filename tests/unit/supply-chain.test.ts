@@ -80,8 +80,9 @@ describe('parsePackageJson', () => {
     // A non-range spec has no check version — listed, not checked.
     expect(deps[3]).toMatchObject({ name: 'typescript', checkVersion: null, osvChecked: false });
   });
-  it('returns [] for invalid JSON', () => {
-    expect(parsePackageJson('{ nope', 'package.json')).toEqual([]);
+  it('throws for invalid JSON so the manifest is marked failed, not empty (Batch 7)', () => {
+    expect(() => parsePackageJson('{ nope', 'package.json')).toThrow();
+    expect(() => parsePackageJson('[1,2]', 'package.json')).toThrow();
   });
 });
 

@@ -712,8 +712,15 @@
 }
 
 .sev-low,
+.sev-none,
 .sev-unknown {
   color: var(--muted);
+}
+
+.sev-possible,
+.sev-dev {
+  border-color: var(--warn);
+  color: var(--warn-text);
 }
 
 /* Evidence drawer */
