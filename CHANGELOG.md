@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — Batch 11: chart fix, speed, UX and reliability
+## 0.3.1 — Correctness, speed and honesty — 2027-01-01
 
 - **Commit-activity chart fixed**: a percentage `max-width` on
   Recharts' wrapper/surface resolved against its 0px inner
@@ -18,7 +18,6 @@
   repo-switch race guards (supply retry, compare), parallel
   compare loading, idle prefetch of the charts chunk.
 
-## 0.3.1 — Correctness, speed and honesty — 2026-12-31
 
 A senior-engineer audit found 45 confirmed bugs in 0.3.0; this
 release fixes them in ten small, separately verified batches.
