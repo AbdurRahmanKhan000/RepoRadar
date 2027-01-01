@@ -31,6 +31,7 @@ import {
 import { APP_VERSION } from '../../src/shared/constants';
 import { formatClockTime, formatDateTime } from '../../src/shared/format';
 import { errorRetryAction, isRefreshDisabled } from '../../src/shared/rate-limit-ui';
+import { ANALYSIS_WATCHDOG_MS, isSameRepo, shouldWatchdogError } from '../../src/shared/panel-guards';
 import { useTheme } from '../../src/shared/theme';
 import {
   MAX_SAVED_REPOS,
@@ -99,12 +100,17 @@ let requestCounter = 0;
 
 function App() {
   const { resolved: theme, toggle: toggleTheme } = useTheme();
-  const [lastRepo, setLastRepo] = useState<LastRepoRecord | null>(null);
+  const [lastRepo, setLastRepoState] = useState<LastRepoRecord | null>(null);
+  const setLastRepo = useCallback((record: LastRepoRecord | null) => {
+    lastRepoRef.current = record;
+    setLastRepoState(record);
+  }, []);
   const [state, setState] = useState<PanelState>({ status: 'idle' });
   const [drawerCategory, setDrawerCategory] = useState<CategoryScore | null>(null);
   const drawerTriggerRef = useRef<HTMLButtonElement | null>(null);
   const portRef = useRef<ReturnType<typeof browser.runtime.connect> | null>(null);
   const requestIdRef = useRef<string>('');
+  const lastRepoRef = useRef<LastRepoRecord | null>(null);
 
   const savedStoreRef = useRef<SavedReposStore | null>(null);
   if (!savedStoreRef.current) savedStoreRef.current = new SavedReposStore(chromeLocalStore);
@@ -116,6 +122,8 @@ function App() {
   const [exportError, setExportError] = useState<string | null>(null);
   const [exportBusy, setExportBusy] = useState(false);
   const [supplyChainRetrying, setSupplyChainRetrying] = useState(false);
+  const [announcement, setAnnouncement] = useState('');
+  const compareTokenRef = useRef(0);
 
   const [connTest, setConnTest] = useState<{
     status: 'idle' | 'loading' | 'done';
@@ -150,21 +158,53 @@ function App() {
     const port = browser.runtime.connect({ name: ANALYSIS_PORT_NAME });
     portRef.current = port;
     const isCurrent = () => requestIdRef.current === requestId;
+    // Watchdog (Batch 11): if no stage renders within the
+    // bound, the background worker is wedged — show an honest
+    // error with retry instead of an eternal skeleton. A
+    // rendered score is never replaced (shouldWatchdogError).
+    const watchdog = window.setTimeout(() => {
+      if (!isCurrent()) return;
+      setState((prev) =>
+        shouldWatchdogError(prev.status)
+          ? {
+              status: 'error',
+              repo,
+              error: {
+                code: 'UNKNOWN',
+                message: 'RepoRadar took too long to respond. Try refreshing.',
+                status: null,
+                detail: `No analysis stage within ${ANALYSIS_WATCHDOG_MS}ms`,
+                rateLimit: null,
+              },
+              hasCachedReport: false,
+            }
+          : prev,
+      );
+    }, ANALYSIS_WATCHDOG_MS);
+    const clearWatchdog = () => window.clearTimeout(watchdog);
     port.onMessage.addListener((message: unknown) => {
       if (!isCurrent()) return; // stale repo/response: discard
       if (isAnalysisStageMessage(message)) {
         if (message.requestId !== requestId) return;
+        clearWatchdog();
         setState({ status: 'ready', repo, result: message.result });
+        if (message.stage === 'core') {
+          setAnnouncement(
+            `Score ready for ${repo.owner}/${repo.repo}. Checking trajectory and dependencies.`,
+          );
+        }
         return;
       }
       if (isAnalysisCompleteMessage(message)) {
         if (message.requestId !== undefined && message.requestId !== requestId) return;
         const { overview, report, activity, trajectory, supplyChain, verdict, timings } = message;
+        clearWatchdog();
         setState({
           status: 'ready',
           repo,
           result: { overview, report, activity, trajectory, supplyChain, verdict, timings },
         });
+        setAnnouncement(`Analysis complete for ${repo.owner}/${repo.repo}: ${verdict.title}.`);
         port.disconnect();
         return;
       }
@@ -192,6 +232,7 @@ function App() {
       }
     });
     port.onDisconnect.addListener(() => {
+      clearWatchdog();
       if (!isCurrent()) return;
       setState((prev) =>
         prev.status === 'loading'
@@ -233,6 +274,8 @@ function App() {
       .then((response: unknown) => {
         setSupplyChainRetrying(false);
         if (!isMessageOfType(response, 'SUPPLY_CHAIN_RESULT')) return;
+        // Repo switched while retrying: never yank the panel back.
+        if (!isSameRepo(lastRepoRef.current, repo)) return;
         // Re-run cache-first so the verdict recomputes against
         // the fresh supply-chain data.
         analyze(repo, false);
@@ -291,6 +334,24 @@ function App() {
       area.remove();
     }
   }
+
+  // Prefetch the lazy charts chunk while idle (Batch 11) so
+  // the gauge/bars are ready when the core score lands, without
+  // weighing down first paint.
+  useEffect(() => {
+    const idleApi = window as unknown as {
+      requestIdleCallback?: (cb: () => void) => number;
+      cancelIdleCallback?: (handle: number) => void;
+    };
+    const ric = idleApi.requestIdleCallback?.bind(window);
+    const handle = ric
+      ? ric(() => void import('./charts').catch(() => undefined))
+      : window.setTimeout(() => void import('./charts').catch(() => undefined), 500);
+    return () => {
+      if (ric) idleApi.cancelIdleCallback?.(handle);
+      else window.clearTimeout(handle);
+    };
+  }, []);
 
   useEffect(() => {
     void browser.storage.local.get(LAST_REPO_STORAGE_KEY).then((stored) => {
@@ -483,16 +544,21 @@ function App() {
 
   const runCompare = useCallback(() => {
     if (compareSelected.length < 2) return;
+    const token = ++compareTokenRef.current;
     setCompareView({ status: 'loading' });
     void (async () => {
-      const entries: CompareEntry[] = [];
-      for (const repoId of compareSelected) {
-        const [, ownerRepo] = repoId.split(':');
-        const [owner, repo] = (ownerRepo ?? '').split('/');
-        if (!owner || !repo) continue;
-        const entry = await fetchCompareEntry(owner, repo);
-        if (entry) entries.push(entry);
-      }
+      // Parallel (Batch 11): at most 3 entries, mostly cached;
+      // sequential fetching tripled compare latency for nothing.
+      const fetched = await Promise.all(
+        compareSelected.map(async (repoId) => {
+          const [, ownerRepo] = repoId.split(':');
+          const [owner, repo] = (ownerRepo ?? '').split('/');
+          if (!owner || !repo) return null;
+          return fetchCompareEntry(owner, repo);
+        }),
+      );
+      if (compareTokenRef.current !== token) return; // superseded
+      const entries = fetched.filter((e): e is CompareEntry => e !== null);
       if (entries.length < 2) {
         setCompareView({
           status: 'error',
@@ -540,6 +606,9 @@ function App() {
 
   return (
     <main className="sidepanel">
+      <p className="visually-hidden" role="status" aria-live="polite">
+        {announcement}
+      </p>
       <header className="sidepanel-header">
         <img
           className="mark-img"

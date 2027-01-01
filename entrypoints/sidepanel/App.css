@@ -564,9 +564,14 @@
   min-width: 0;
 }
 
-.activity-chart .recharts-wrapper,
+/* NOTE: never put max-width on .recharts-wrapper/.recharts-surface
+ * — Recharts' ResponsiveContainer wraps the chart in a 0px-wide
+ * inner div (overflow visible), so a percentage max-width
+ * resolves to 0 and the whole chart is clipped blank (owner
+ * live bug, Batch 11). ResponsiveContainer already sizes the
+ * chart to the container; no cap is needed. */
 .activity-chart .recharts-surface {
-  max-width: 100%;
+  display: block;
 }
 
 .chart-note {

@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased — Batch 11: chart fix, speed, UX and reliability
+
+- **Commit-activity chart fixed**: a percentage `max-width` on
+  Recharts' wrapper/surface resolved against its 0px inner
+  container and collapsed the chart to zero width (caption
+  rendered, bars invisible). Bars and axes render again, with
+  no horizontal scrollbar at panel or narrow widths.
+- **Faster first score**: the 7 core endpoints run in one wave
+  (budget-aware launch cap), trajectory/supply-chain start
+  concurrently with core when the reported budget provably
+  covers them, cache reads are batched, and the legacy-cache
+  full-storage scan runs once per worker lifetime instead of
+  on every miss.
+- **UX/reliability**: analysis watchdog instead of an eternal
+  skeleton, screen-reader announcements for score completion,
+  repo-switch race guards (supply retry, compare), parallel
+  compare loading, idle prefetch of the charts chunk.
+
 ## 0.3.1 — Correctness, speed and honesty — 2026-12-31
 
 A senior-engineer audit found 45 confirmed bugs in 0.3.0; this

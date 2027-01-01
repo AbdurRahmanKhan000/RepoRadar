@@ -25,6 +25,12 @@ export interface CachedValue<T> {
 export interface CacheStore {
   get<T>(key: string): Promise<CachedValue<T> | null>;
   getWithTtl<T>(key: string, ttlMs: number, nowMs?: number): Promise<CachedValue<T> | null>;
+  /** Batch read (Batch 11): one storage round-trip for several
+   *  keys instead of one per key. Results align with requests. */
+  getManyWithTtl<T>(
+    requests: readonly { key: string; ttlMs: number }[],
+    nowMs?: number,
+  ): Promise<(CachedValue<T> | null)[]>;
   set<T>(key: string, entry: CacheEntry<T>): Promise<void>;
   remove(key: string): Promise<void>;
   clear(): Promise<void>;
@@ -91,22 +97,50 @@ function asCacheEntry<T>(raw: unknown): CacheEntry<T> | null {
 }
 
 export class ChromeStorageCache implements CacheStore {
+  /** Legacy (pre-lowercase-key) entries, scanned ONCE per
+   *  service-worker lifetime (Batch 11). Previously every cache
+   *  miss ran storage.local.get(null) — a full-storage scan —
+   *  and a fresh analysis missed ~9 times, so first-score paid
+   *  nine full scans that grew with every cached repo. Now the
+   *  first miss scans once, remembers any legacy keys, and
+   *  later misses consult this map only. */
+  private legacyScan: Promise<Map<string, { legacyKey: string; raw: unknown }>> | null = null;
+
+  private scanLegacy(): Promise<Map<string, { legacyKey: string; raw: unknown }>> {
+    if (!this.legacyScan) {
+      this.legacyScan = (async () => {
+        const all = await browser.storage.local.get(null);
+        const map = new Map<string, { legacyKey: string; raw: unknown }>();
+        for (const [k, raw] of Object.entries(all)) {
+          // Only mixed-case cache keys can be legacy entries;
+          // lowercase keys are current-format and read directly.
+          if (k.startsWith('reporadar:cache:') && k !== k.toLowerCase()) {
+            map.set(k.toLowerCase(), { legacyKey: k, raw });
+          }
+        }
+        return map;
+      })();
+    }
+    return this.legacyScan;
+  }
+
+  private async migrateLegacy<T>(key: string): Promise<CachedValue<T> | null> {
+    const legacy = await this.scanLegacy();
+    const found = legacy.get(key.toLowerCase());
+    if (!found) return null;
+    legacy.delete(key.toLowerCase());
+    const entry = asCacheEntry<T>(found.raw);
+    await browser.storage.local.remove(found.legacyKey);
+    if (!entry) return null;
+    await browser.storage.local.set({ [key]: entry });
+    return { entry, stale: false };
+  }
+
   async get<T>(key: string): Promise<CachedValue<T> | null> {
     const result = await browser.storage.local.get(key);
     const entry = asCacheEntry<T>(result[key]);
     if (entry) return { entry, stale: false };
-    // Migrate a pre-lowercase entry for the same repository, if
-    // one exists, instead of orphaning the user's cached report.
-    const all = await browser.storage.local.get(null);
-    const legacyKey = Object.keys(all).find(
-      (k) => k !== key && k.toLowerCase() === key.toLowerCase(),
-    );
-    if (!legacyKey) return null;
-    const legacy = asCacheEntry<T>(all[legacyKey]);
-    await browser.storage.local.remove(legacyKey);
-    if (!legacy) return null;
-    await browser.storage.local.set({ [key]: legacy });
-    return { entry: legacy, stale: false };
+    return this.migrateLegacy<T>(key);
   }
 
   /** Get with a TTL check — the caller decides fresh vs stale. */
@@ -114,6 +148,22 @@ export class ChromeStorageCache implements CacheStore {
     const found = await this.get<T>(key);
     if (!found) return null;
     return { entry: found.entry, stale: isStale(found.entry.fetchedAt, ttlMs, nowMs) };
+  }
+
+  async getManyWithTtl<T>(
+    requests: readonly { key: string; ttlMs: number }[],
+    nowMs = Date.now(),
+  ): Promise<(CachedValue<T> | null)[]> {
+    if (requests.length === 0) return [];
+    const result = await browser.storage.local.get(requests.map((r) => r.key));
+    return Promise.all(
+      requests.map(async ({ key, ttlMs }) => {
+        const entry = asCacheEntry<T>(result[key]);
+        const found = entry ? { entry, stale: false } : await this.migrateLegacy<T>(key);
+        if (!found) return null;
+        return { entry: found.entry, stale: isStale(found.entry.fetchedAt, ttlMs, nowMs) };
+      }),
+    );
   }
 
   async set<T>(key: string, entry: CacheEntry<T>): Promise<void> {
@@ -155,6 +205,13 @@ export class InMemoryCache implements CacheStore {
     const found = await this.get<T>(key);
     if (!found) return null;
     return { entry: found.entry, stale: isStale(found.entry.fetchedAt, ttlMs, nowMs) };
+  }
+
+  async getManyWithTtl<T>(
+    requests: readonly { key: string; ttlMs: number }[],
+    nowMs = Date.now(),
+  ): Promise<(CachedValue<T> | null)[]> {
+    return Promise.all(requests.map(({ key, ttlMs }) => this.getWithTtl<T>(key, ttlMs, nowMs)));
   }
 
   async set<T>(key: string, entry: CacheEntry<T>): Promise<void> {

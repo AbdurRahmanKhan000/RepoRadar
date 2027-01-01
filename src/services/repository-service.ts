@@ -59,9 +59,15 @@ import type { SupplyChainData } from '../supply-chain/types';
 /** Batch 3 — request-economy thresholds. The unauthenticated
  *  GitHub budget is 60 requests/hour; a fresh analysis costs at
  *  most 16, so scheduling matters more than speed:
- *   - core activity (7 endpoints) runs first, at most
- *     ACTIVITY_CONCURRENCY at once (a parallel burst invites
- *     GitHub's secondary rate limit);
+ *   - core activity (7 endpoints) runs in ONE wave
+ *     (ACTIVITY_CONCURRENCY = 7, Batch 11): seven small GETs
+ *     once per user action is well inside GitHub's secondary
+ *     limits (which target sustained/high-concurrency abuse),
+ *     and the launch cap is budget-aware — when the reported
+ *     remaining budget is smaller than the wave, only that many
+ *     endpoints launch and the rest defer honestly. The old
+ *     cap of 4 forced two sequential waves and roughly doubled
+ *     core latency for no budget benefit (same request count);
  *   - trajectory (commit_activity, 1 request, up to 4 with bounded
  *     budget-guarded 202 retries) runs only when at least
  *     TRAJECTORY_MIN_REMAINING requests remain afterwards;
@@ -75,7 +81,7 @@ import type { SupplyChainData } from '../supply-chain/types';
  *  Deferred is unknown, never zero, and coverage/verdict treat
  *  it that way. Unknown remaining (no headers) never defers:
  *  we do not guess a budget GitHub did not report. */
-export const ACTIVITY_CONCURRENCY = 4;
+export const ACTIVITY_CONCURRENCY = 7;
 export const TRAJECTORY_MIN_REMAINING = 3;
 export const SUPPLY_CHAIN_MIN_REMAINING = 8;
 
@@ -162,10 +168,13 @@ export class RepositoryService {
     // Always read the cache first, even on force-refresh: the
     // cached copy is the fallback when the live request fails.
     // Force-refresh only skips the "fresh enough" shortcut below.
-    const [rawCachedRepo, rawCachedLang] = await Promise.all([
-      this.cache.getWithTtl<RepositoryFacts>(repoKey, CORE_TTL_MS),
-      this.cache.getWithTtl<LanguageBreakdown>(langKey, LANGUAGES_TTL_MS),
-    ]);
+    const [rawCachedRepo, rawCachedLang] = (await this.cache.getManyWithTtl([
+      { key: repoKey, ttlMs: CORE_TTL_MS },
+      { key: langKey, ttlMs: LANGUAGES_TTL_MS },
+    ])) as [
+      Awaited<ReturnType<CacheStore['getWithTtl']>> & { entry: { value: RepositoryFacts } } | null,
+      Awaited<ReturnType<CacheStore['getWithTtl']>> & { entry: { value: LanguageBreakdown } } | null,
+    ];
     // Cached values are untrusted (Batch 8): validate/repair
     // counts, dates, canonical identity, watchers provenance and
     // language percentages; an unrepairable entry is no cache.
@@ -369,10 +378,12 @@ export class RepositoryService {
     // cached, emit it immediately so the panel shows a score in
     // milliseconds while fresh data loads behind it. Zero
     // network; the live stages below replace it as they land.
+    let cachedHasStats = false;
     if (options.onStage) {
       const cacheStarted = Date.now();
       const cached = await this.buildCachedResult(ref, options.nowMs ?? Date.now(), timings);
       timings.cacheMs = Date.now() - cacheStarted;
+      cachedHasStats = cached?.activity.commitActivity != null;
       if (cached) emit('cached', cached);
     }
 
@@ -425,6 +436,45 @@ export class RepositoryService {
       };
     };
 
+    // --- Early secondary launch (Batch 11): when the reported
+    // budget provably covers core (7) plus a secondary stage's
+    // reserve, start that stage concurrently WITH core instead
+    // of after it — total time drops by a whole stage latency.
+    // Gates are the Batch 3 thresholds applied to the post-core
+    // remaining (remaining - 7): trajectory needs >= 3 after
+    // core (launch at >= 10), supply chain >= 8 (launch at
+    // >= 15). Unknown remaining never early-launches: we do not
+    // guess a budget GitHub did not report. Stage events still
+    // emit after core, in order.
+    // Snapshot budget: an early secondary failure (e.g. stats
+    // rate-limited) must never mark the shared budget limited
+    // before core launches and defer the whole core stage.
+    const earlyTrajectoryBudget: BudgetState | null =
+      !budget.limited &&
+      budget.remaining !== null &&
+      budget.remaining >= CORE_ENDPOINTS.length + TRAJECTORY_MIN_REMAINING &&
+      (options.forceRefresh || !cachedHasStats)
+        ? { ...budget }
+        : null;
+    const earlyTrajectory = earlyTrajectoryBudget
+      ? this.fetchCommitActivityPart(canonicalRef, earlyTrajectoryBudget)
+      : null;
+    const earlySupplyBudget: BudgetState | null =
+      !budget.limited &&
+      budget.remaining !== null &&
+      budget.remaining >= CORE_ENDPOINTS.length + SUPPLY_CHAIN_MIN_REMAINING
+        ? { ...budget, remaining: budget.remaining - CORE_ENDPOINTS.length }
+        : null;
+    // If core throws (a bug, not an API failure), the early
+    // promises must not surface as unhandled rejections.
+    earlyTrajectory?.catch(() => undefined);
+    const earlySupplyStarted = Date.now();
+    const earlySupply = earlySupplyBudget
+      ? this.getSupplyChain(canonicalRef, options, nowMs, earlySupplyBudget)
+      : null;
+    earlySupply?.catch(() => undefined);
+    const earlyTrajectoryStarted = Date.now();
+
     // --- Core stage: overview + 7 activity endpoints. This is
     // the first renderable score; trajectory and supply chain
     // are pending placeholders (unknown, never clean), so the
@@ -459,13 +509,20 @@ export class RepositoryService {
       (budget.remaining === null || budget.remaining >= SUPPLY_CHAIN_MIN_REMAINING);
 
     const trajectoryTask = (async (): Promise<void> => {
-      const stageStarted = Date.now();
+      const stageStarted = earlyTrajectory ? earlyTrajectoryStarted : Date.now();
       const part =
-        core.freshCache && core.cachedActivity?.commitActivity !== null && core.cachedActivity
+        core.freshCache && core.cachedActivity?.commitActivity !== null && core.cachedActivity && !earlyTrajectory
           ? core.parts.commitActivity
-          : trajectoryAllowed
-            ? await this.fetchCommitActivityPart(canonicalRef, budget)
-            : deferredPart('commitActivity', 'Trajectory', budget);
+          : earlyTrajectory
+            ? await earlyTrajectory
+            : trajectoryAllowed
+              ? await this.fetchCommitActivityPart(canonicalRef, budget)
+              : deferredPart('commitActivity', 'Trajectory', budget);
+      if (earlyTrajectoryBudget) {
+        budget.rateLimit = mergeLatestRateLimit(budget.rateLimit, earlyTrajectoryBudget.rateLimit);
+        budget.remaining = budget.rateLimit?.remaining ?? budget.remaining;
+        if (budget.remaining !== null && budget.remaining <= 0) budget.limited = true;
+      }
       activity = assembleActivity(
         { ...core.parts, commitActivity: part },
         core.cachedActivity,
@@ -502,15 +559,17 @@ export class RepositoryService {
     })();
 
     const supplyTask = (async (): Promise<void> => {
-      const stageStarted = Date.now();
+      const stageStarted = earlySupply ? earlySupplyStarted : Date.now();
       // getSupplyChain re-checks the budget gate itself; pass a
       // snapshot so the concurrent trajectory spend cannot
       // retroactively defer a stage already admitted. Its own
       // manifest fetches still stop at an exhausted window.
-      const supplyBudget: BudgetState = { ...budget };
-      supplyChain = supplyAllowed || core.cachedSupplyChain
-        ? await this.getSupplyChain(canonicalRef, options, nowMs, supplyBudget)
-        : await this.getSupplyChain(canonicalRef, options, nowMs, budget);
+      const supplyBudget: BudgetState = earlySupplyBudget ?? { ...budget };
+      supplyChain = earlySupply
+        ? await earlySupply
+        : supplyAllowed || core.cachedSupplyChain
+          ? await this.getSupplyChain(canonicalRef, options, nowMs, supplyBudget)
+          : await this.getSupplyChain(canonicalRef, options, nowMs, budget);
       budget.rateLimit = mergeLatestRateLimit(budget.rateLimit, supplyBudget.rateLimit);
       budget.remaining = budget.rateLimit?.remaining ?? budget.remaining;
       if (budget.remaining !== null && budget.remaining <= 0) budget.limited = true;
@@ -534,40 +593,30 @@ export class RepositoryService {
     nowMs: number,
     timings: AnalysisStageTimings,
   ): Promise<ReportResult | null> {
-    const [rawRepo, rawLang, rawActivity, rawSupply] = await Promise.all([
-      this.cache.getWithTtl<RepositoryFacts>(
-        cacheKeyForRepo(ref.platform, ref.owner, ref.repo),
-        CORE_TTL_MS,
-      ),
-      this.cache.getWithTtl<LanguageBreakdown>(
-        cacheKeyForLanguages(ref.platform, ref.owner, ref.repo),
-        LANGUAGES_TTL_MS,
-      ),
-      this.cache.getWithTtl<ActivityData>(
-        cacheKeyForActivity(ref.platform, ref.owner, ref.repo),
-        ACTIVITY_TTL_MS,
-      ),
-      this.cache.getWithTtl<SupplyChainData>(
-        cacheKeyForSupplyChain(ref.platform, ref.owner, ref.repo),
-        SUPPLY_CHAIN_TTL_MS,
-      ),
-    ]);
+    const [rawRepo, rawLang, rawActivity, rawSupply] = (await this.cache.getManyWithTtl([
+      { key: cacheKeyForRepo(ref.platform, ref.owner, ref.repo), ttlMs: CORE_TTL_MS },
+      { key: cacheKeyForLanguages(ref.platform, ref.owner, ref.repo), ttlMs: LANGUAGES_TTL_MS },
+      { key: cacheKeyForActivity(ref.platform, ref.owner, ref.repo), ttlMs: ACTIVITY_TTL_MS },
+      { key: cacheKeyForSupplyChain(ref.platform, ref.owner, ref.repo), ttlMs: SUPPLY_CHAIN_TTL_MS },
+    ])) as [
+      { entry: { value: RepositoryFacts }; stale: boolean } | null,
+      { entry: { value: LanguageBreakdown }; stale: boolean } | null,
+      { entry: { value: ActivityData }; stale: boolean } | null,
+      { entry: { value: SupplyChainData }; stale: boolean } | null,
+    ];
     const facts = rawRepo ? normalizeCachedFacts(rawRepo.entry.value) : null;
     if (!rawRepo || !facts) return null;
     let activityEntry = rawActivity;
     let supplyEntry = rawSupply;
     if (!activityEntry && (facts.owner !== ref.owner || facts.name !== ref.repo)) {
       // Activity/supply are cached under the canonical identity.
-      [activityEntry, supplyEntry] = await Promise.all([
-        this.cache.getWithTtl<ActivityData>(
-          cacheKeyForActivity(ref.platform, facts.owner, facts.name),
-          ACTIVITY_TTL_MS,
-        ),
-        this.cache.getWithTtl<SupplyChainData>(
-          cacheKeyForSupplyChain(ref.platform, facts.owner, facts.name),
-          SUPPLY_CHAIN_TTL_MS,
-        ),
-      ]);
+      [activityEntry, supplyEntry] = (await this.cache.getManyWithTtl([
+        { key: cacheKeyForActivity(ref.platform, facts.owner, facts.name), ttlMs: ACTIVITY_TTL_MS },
+        { key: cacheKeyForSupplyChain(ref.platform, facts.owner, facts.name), ttlMs: SUPPLY_CHAIN_TTL_MS },
+      ])) as [
+        { entry: { value: ActivityData }; stale: boolean } | null,
+        { entry: { value: SupplyChainData }; stale: boolean } | null,
+      ];
     }
     if (!activityEntry) return null;
     const activity = normalizeActivityData(activityEntry.entry.value);
@@ -620,20 +669,15 @@ export class RepositoryService {
     ref: RepoRef,
     nowMs: number = Date.now(),
   ): Promise<{ overview: OverviewResult; report: RepositoryReport } | null> {
-    const [rawCachedRepo, rawCachedLang, cachedActivity] = await Promise.all([
-      this.cache.getWithTtl<RepositoryFacts>(
-        cacheKeyForRepo(ref.platform, ref.owner, ref.repo),
-        CORE_TTL_MS,
-      ),
-      this.cache.getWithTtl<LanguageBreakdown>(
-        cacheKeyForLanguages(ref.platform, ref.owner, ref.repo),
-        LANGUAGES_TTL_MS,
-      ),
-      this.cache.getWithTtl<ActivityData>(
-        cacheKeyForActivity(ref.platform, ref.owner, ref.repo),
-        ACTIVITY_TTL_MS,
-      ),
-    ]);
+    const [rawCachedRepo, rawCachedLang, cachedActivity] = (await this.cache.getManyWithTtl([
+      { key: cacheKeyForRepo(ref.platform, ref.owner, ref.repo), ttlMs: CORE_TTL_MS },
+      { key: cacheKeyForLanguages(ref.platform, ref.owner, ref.repo), ttlMs: LANGUAGES_TTL_MS },
+      { key: cacheKeyForActivity(ref.platform, ref.owner, ref.repo), ttlMs: ACTIVITY_TTL_MS },
+    ])) as [
+      { entry: { value: RepositoryFacts }; stale: boolean } | null,
+      { entry: { value: LanguageBreakdown }; stale: boolean } | null,
+      { entry: { value: ActivityData }; stale: boolean } | null,
+    ];
     const sanitizedFacts = rawCachedRepo ? normalizeCachedFacts(rawCachedRepo.entry.value) : null;
     if (!rawCachedRepo || !sanitizedFacts) return null;
     const cachedRepo = {
@@ -779,13 +823,16 @@ export class RepositoryService {
   }> {
     const provider = getProviderForRef(ref);
     const activityKey = cacheKeyForActivity(ref.platform, ref.owner, ref.repo);
-    const [cached, cachedSupply] = await Promise.all([
-      this.cache.getWithTtl<ActivityData>(activityKey, ACTIVITY_TTL_MS),
-      this.cache.getWithTtl<SupplyChainData>(
-        cacheKeyForSupplyChain(ref.platform, ref.owner, ref.repo),
-        SUPPLY_CHAIN_TTL_MS,
-      ),
-    ]);
+    const [cached, cachedSupply] = (await this.cache.getManyWithTtl([
+      { key: activityKey, ttlMs: ACTIVITY_TTL_MS },
+      {
+        key: cacheKeyForSupplyChain(ref.platform, ref.owner, ref.repo),
+        ttlMs: SUPPLY_CHAIN_TTL_MS,
+      },
+    ])) as [
+      { entry: { value: ActivityData }; stale: boolean } | null,
+      { entry: { value: SupplyChainData }; stale: boolean } | null,
+    ];
     const cachedSupplyChain =
       cachedSupply && cachedSupply.entry.value?.status !== 'unknown'
         ? cachedSupply.entry.value
@@ -880,8 +927,17 @@ export class RepositoryService {
         parts[task.endpoint] = part as never;
       }
     };
+    // Budget-aware launch cap (Batch 11): never launch more
+    // concurrent core requests than the reported remaining
+    // budget can pay for. Unknown remaining launches the full
+    // wave; per-launch checks in the worker still defer when a
+    // response reports the window exhausted mid-wave.
+    const launchCap =
+      budget.remaining === null
+        ? ACTIVITY_CONCURRENCY
+        : Math.max(1, Math.min(ACTIVITY_CONCURRENCY, budget.remaining));
     await Promise.all(
-      Array.from({ length: Math.min(ACTIVITY_CONCURRENCY, tasks.length) }, () => worker()),
+      Array.from({ length: Math.min(launchCap, tasks.length) }, () => worker()),
     );
     return {
       activity: assembleActivity(parts, cachedActivity),
