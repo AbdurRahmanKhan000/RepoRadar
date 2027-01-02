@@ -241,6 +241,40 @@ describe('progressive stages', () => {
     expect(final.supplyChain.pending).toBeUndefined();
   });
 
+  it('golden stage sequence: cold core→trajectory→supplyChain→complete, warm cached first', async () => {
+    const { facts, activity } = activeRepo();
+    const languages = {
+      entries: [{ name: 'TypeScript', bytes: 100, percent: 100 }],
+      totalBytes: 100,
+      fetchedAt: new Date(FIXED_NOW).toISOString(),
+    };
+    fakeProvider.getRepository.mockImplementation(() => delayed(0, facts));
+    fakeProvider.getLanguages.mockImplementation(() => delayed(0, languages));
+    fakeProvider.getContributors.mockImplementation(() => delayed(0, activity.contributors));
+    fakeProvider.getCommits.mockImplementation(() => delayed(0, activity.commits));
+    fakeProvider.getReleases.mockImplementation(() => delayed(0, activity.releases));
+    fakeProvider.getIssues.mockImplementation(() => delayed(0, activity.issues));
+    fakeProvider.getPulls.mockImplementation(() => delayed(0, activity.pulls));
+    fakeProvider.getCommunityProfile.mockImplementation(() =>
+      delayed(0, activity.communityProfile),
+    );
+    fakeProvider.getCiPresence.mockImplementation(() => delayed(0, true));
+    // Deterministic secondary order: trajectory lands before supply.
+    fakeProvider.getCommitActivity.mockImplementation(() => delayed(5, null));
+    fakeProvider.getRootListing.mockImplementation(() =>
+      delayed(40, { entries: [], truncated: false }),
+    );
+
+    const service = new RepositoryService(new InMemoryCache());
+    const cold: string[] = [];
+    await service.getReport(ref, { nowMs: FIXED_NOW, onStage: (s) => cold.push(s) });
+    expect(cold).toEqual(['core', 'trajectory', 'supplyChain', 'complete']);
+
+    const warm: string[] = [];
+    await service.getReport(ref, { nowMs: FIXED_NOW, onStage: (s) => warm.push(s) });
+    expect(warm).toEqual(['cached', 'core', 'trajectory', 'supplyChain', 'complete']);
+  });
+
   it('cached stage paints first on a warm cache', async () => {
     const service = new RepositoryService(new InMemoryCache());
     await service.getReport(ref, { nowMs: FIXED_NOW });
