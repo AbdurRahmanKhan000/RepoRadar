@@ -13,6 +13,7 @@
 //   last context in chrome.storage.local so the popup and side panel
 //   can read it without a `tabs` permission.
 
+import { getSidePanelApi } from '../src/shared/browser-api';
 import { parseRepoFromUrl, repoId } from '../src/shared/repo-url';
 import {
   LAST_REPO_STORAGE_KEY,
@@ -73,11 +74,7 @@ function injectEntrypoint(context: RepoContext): void {
     // Try directly first (guarded: the API may be undefined in a
     // content script), fall back to the background message route.
     const openDirectly = async () => {
-      const sidePanel = (
-        browser as unknown as {
-          sidePanel?: { open: (opts?: Record<string, unknown>) => Promise<void> };
-        }
-      ).sidePanel;
+      const sidePanel = getSidePanelApi();
       if (!sidePanel) throw new Error('Side Panel API unavailable in this context');
       await sidePanel.open();
     };

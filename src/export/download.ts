@@ -4,6 +4,8 @@
 // extension page. If both fail, the caller surfaces a clear error
 // — an export is never silently lost.
 
+import { getDownloadsApi } from '../shared/browser-api';
+
 export type DownloadResult = { ok: true } | { ok: false; error: string };
 
 /** e.g. reporadar-react-react-2026-11-13.json */
@@ -39,11 +41,7 @@ export async function downloadFile(
   content: string,
   mimeType: string,
 ): Promise<DownloadResult> {
-  const downloadsApi = (
-    browser as unknown as {
-      downloads?: { download: (opts: { url: string; filename: string; saveAs?: boolean }) => Promise<number> };
-    }
-  ).downloads;
+  const downloadsApi = getDownloadsApi();
   if (downloadsApi) {
     const blob = new Blob([content], { type: mimeType });
     const url = URL.createObjectURL(blob);

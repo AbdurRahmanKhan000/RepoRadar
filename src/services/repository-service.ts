@@ -884,7 +884,7 @@ export class RepositoryService {
       const parts = allCachedParts();
       if (!cachedActivity) {
         for (const endpoint of CORE_ENDPOINTS) {
-          parts[endpoint] = deferredPart(endpoint, ENDPOINT_LABELS[endpoint], budget) as never;
+          setActivityPart(parts, endpoint, deferredPart(endpoint, ENDPOINT_LABELS[endpoint], budget));
         }
         parts.commitActivity = deferredPart('commitActivity', 'Trajectory', budget);
       }
@@ -915,16 +915,16 @@ export class RepositoryService {
       while (nextTask < tasks.length) {
         const task = tasks[nextTask++] as (typeof tasks)[number];
         if (budget.limited || (budget.remaining !== null && budget.remaining <= 0)) {
-          parts[task.endpoint] = deferredPart(
+          setActivityPart(
+            parts,
             task.endpoint,
-            ENDPOINT_LABELS[task.endpoint],
-            budget,
-          ) as never;
+            deferredPart(task.endpoint, ENDPOINT_LABELS[task.endpoint], budget),
+          );
           continue;
         }
         const part = await task.run();
         noteBudget(budget, part);
-        parts[task.endpoint] = part as never;
+        setActivityPart(parts, task.endpoint, part);
       }
     };
     // Budget-aware launch cap (Batch 11): never launch more
@@ -1055,6 +1055,21 @@ export interface ActivityPart<K extends ActivityEndpoint = ActivityEndpoint> {
 }
 
 export type ActivityPartMap = { [K in ActivityEndpoint]: ActivityPart<K> };
+
+/** Typed setter for the keyed part map (R1). Assigning through a
+ *  union-typed endpoint otherwise needs an `as never` cast at
+ *  every call site; the correlation between endpoint and part
+ *  type is asserted once, here. */
+export function setActivityPart<K extends ActivityEndpoint>(
+  parts: ActivityPartMap,
+  endpoint: K,
+  part: ActivityPart<K>,
+): void {
+  // The one audited assertion: TS cannot prove the correlated
+  // assignment through a generic key, so it is stated here once
+  // instead of `as never` at every call site.
+  (parts as Record<ActivityEndpoint, ActivityPart>)[endpoint] = part;
+}
 
 const CORE_ENDPOINTS: ActivityEndpoint[] = [
   'contributors',

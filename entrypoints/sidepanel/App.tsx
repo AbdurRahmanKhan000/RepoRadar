@@ -28,6 +28,7 @@ import {
   type AnalysisResultPayload,
   type LastRepoRecord,
 } from '../../src/messaging/messages';
+import { getIdleCallbackApi } from '../../src/shared/browser-api';
 import { APP_VERSION } from '../../src/shared/constants';
 import { formatClockTime, formatDateTime } from '../../src/shared/format';
 import { errorRetryAction, isRefreshDisabled } from '../../src/shared/rate-limit-ui';
@@ -339,10 +340,7 @@ function App() {
   // the gauge/bars are ready when the core score lands, without
   // weighing down first paint.
   useEffect(() => {
-    const idleApi = window as unknown as {
-      requestIdleCallback?: (cb: () => void) => number;
-      cancelIdleCallback?: (handle: number) => void;
-    };
+    const idleApi = getIdleCallbackApi();
     const ric = idleApi.requestIdleCallback?.bind(window);
     const handle = ric
       ? ric(() => void import('./charts').catch(() => undefined))

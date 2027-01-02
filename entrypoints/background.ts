@@ -23,14 +23,11 @@ import {
 } from '../src/messaging/messages';
 import { getProviderForHost } from '../src/providers/registry';
 import { RepositoryService, type ReportResult } from '../src/services/repository-service';
+import { getSidePanelApi } from '../src/shared/browser-api';
 import { ChromeStorageCache } from '../src/storage/cache';
 
 async function openPanel(tabId?: number): Promise<void> {
-  const sidePanel = (
-    browser as unknown as {
-      sidePanel?: { open: (opts: { tabId?: number }) => Promise<void> };
-    }
-  ).sidePanel;
+  const sidePanel = getSidePanelApi();
 
   let targetTabId = tabId;
   if (targetTabId === undefined) {

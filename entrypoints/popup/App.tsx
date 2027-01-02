@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { gradeLabel } from '../../src/analysis/scoring';
 import type { RepositoryReport } from '../../src/domain/report';
 import type { OverviewResult } from '../../src/domain/repository';
+import { getSidePanelApi } from '../../src/shared/browser-api';
 import { APP_NAME } from '../../src/shared/constants';
 import { repoUrl } from '../../src/shared/repo-url';
 import { useTheme } from '../../src/shared/theme';
@@ -145,11 +146,7 @@ function App() {
     // back to the background route (full-tab fallback) if the
     // direct call fails or the API is unavailable.
     const openDirectly = async () => {
-      const sidePanel = (
-        browser as unknown as {
-          sidePanel?: { open: (opts: { windowId?: number }) => Promise<void> };
-        }
-      ).sidePanel;
+      const sidePanel = getSidePanelApi();
       if (!sidePanel) throw new Error('Side Panel API unavailable');
       let windowId: number | undefined;
       try {
